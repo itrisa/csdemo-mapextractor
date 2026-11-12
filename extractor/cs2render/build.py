@@ -433,6 +433,7 @@ FLAG_GLASS = 128
 FLAG_TRANSMISSIVE = 256
 FLAG_MODEL_TINT_1 = 512
 FLAG_MODEL_TINT_2 = 1024
+FLAG_SIMPLE_BLEND = 2048
 
 
 def material_table(
@@ -457,6 +458,7 @@ def material_table(
         model_tint_layers = p.get("modelTintLayers", [1.0, 1.0])
         flags |= FLAG_MODEL_TINT_1 if model_tint_layers[0] else 0
         flags |= FLAG_MODEL_TINT_2 if model_tint_layers[1] else 0
+        flags |= FLAG_SIMPLE_BLEND if p.get("simpleBlend") else 0
         layer2 = assignment[spec.layers[1].key][1] if len(spec.layers) > 1 else 0
         overlay = overlays.get(spec.overlay, -1) if spec.overlay else -1
         table[index, 0] = [assignment[spec.layers[0].key][1], layer2, overlay, flags]

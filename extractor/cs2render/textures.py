@@ -190,11 +190,15 @@ def bake_mask(layer: LayerBake, source: TextureSource, size: int) -> np.ndarray:
         ao = source.load(layer.ao, size)
         mask[..., 1] = ao[..., 0] if ao is not None else 1.0
         tint = source.load(layer.tint_mask, size)
-        mask[..., 2] = tint[..., 0] if tint is not None else 1.0
+        mask[..., 2] = tint[..., layer.tint_mask_channel] if tint is not None else 1.0
         if layer.mask_alpha == "metal.g":
             mask[..., 3] = source.load(layer.metal, size)[..., 1]
         elif layer.mask_alpha == "selfillum.r":
             mask[..., 3] = source.load(layer.self_illum, size)[..., 0]
+        elif layer.mask_alpha == "blendmask.r":
+            blend_mask = source.load(layer.blend_mask, size)
+            # Without a mask the blend switches layers at the vertex blend value 0.5.
+            mask[..., 3] = blend_mask[..., 0] if blend_mask is not None else 0.5
     return mask
 
 

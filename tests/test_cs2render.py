@@ -61,6 +61,37 @@ class SecondaryUvTests(unittest.TestCase):
         self.assertFalse(_uses_secondary_uv(_material("csgo_complex.vfx")))
 
 
+class SimpleBlendTests(unittest.TestCase):
+    def _material(self, ints: dict) -> dict:
+        material = _material("csgo_simple_2way_blend.vfx", ints)
+        material["extras"]["vmat"]["TextureParams"] = {
+            "g_tColorA": "a.vtex",
+            "g_tNormalA": "na.vtex",
+            "g_tColorB": "b.vtex",
+            "g_tNormalB": "nb.vtex",
+            "g_tMask": "mask.vtex",
+            "g_tTintMask": "tint.vtex",
+        }
+        material["pbrMetallicRoughness"] = {"baseColorFactor": [0.75, 0.125, 0.0625, 1.0]}
+        return material
+
+    def test_two_layers_blend_by_mask(self):
+        spec = M.classify(0, self._material({"F_ENABLE_TINT_MASKS": 1}))
+        self.assertEqual(spec.family, M.BLEND)
+        a, b = spec.layers
+        self.assertEqual((a.color, a.normal, a.blend_mask, a.mask_alpha), ("a.vtex", "na.vtex", None, "none"))
+        self.assertEqual((b.color, b.normal, b.blend_mask, b.mask_alpha), ("b.vtex", "nb.vtex", "mask.vtex", "blendmask.r"))
+        self.assertEqual((a.tint_mask, a.tint_mask_channel, b.tint_mask, b.tint_mask_channel), ("tint.vtex", 0, "tint.vtex", 1))
+        self.assertTrue(spec.params["simpleBlend"])
+        self.assertEqual(spec.params["vertexTint"], [0.75, 0.125, 0.0625])
+        self.assertEqual(spec.params["blendSoftness"], 0.0)
+        self.assertIsNone(spec.overlay)
+
+    def test_tint_covers_everything_without_tint_masks(self):
+        spec = M.classify(0, self._material({}))
+        self.assertTrue(all(layer.tint_mask is None for layer in spec.layers))
+
+
 if __name__ == "__main__":
     unittest.main()
 

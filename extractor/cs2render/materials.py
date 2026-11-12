@@ -52,9 +52,11 @@ class LayerBake:
     tint_mask: str | None = None
     metal: str | None = None
     self_illum: str | None = None
+    blend_mask: str | None = None
+    tint_mask_channel: int = 0
     alpha: str = "none"  # none | color.a (opacity)
     ao_source: str = "none"  # none | color.a | height.b | ao.r
-    mask_alpha: str = "none"  # none | height.r | metal.g | selfillum.r
+    mask_alpha: str = "none"  # none | height.r | metal.g | selfillum.r | blendmask.r
     color_correct: bool = False
     csb: tuple[float, float, float] = (1.0, 1.0, 1.0)
     color_tint: tuple[float, float, float] = (1.0, 1.0, 1.0)
@@ -141,6 +143,8 @@ def classify(index: int, material: dict[str, Any]) -> MaterialSpec | None:
         return _environment(index, name, shader, ints, floats, vectors, textures, base_factor)
     if shader in COMPLEX_SHADERS:
         return _complex(index, name, shader, ints, floats, vectors, textures, base_factor, material)
+    if shader == "csgo_simple_2way_blend.vfx":
+        return _simple_blend(index, name, shader, ints, vectors, textures, base_factor, material)
     return None
 
 
@@ -349,6 +353,78 @@ def _complex(
         double_sided=int(ints.get("F_RENDER_BACKFACES", 0)) == 1 or material.get("doubleSided", False),
         params=params,
         uv_scale_axes=(
+            int(ints.get("g_nScaleTexCoordUByModelScaleAxis", 0)),
+            int(ints.get("g_nScaleTexCoordVByModelScaleAxis", 0)),
+        ),
+    )
+
+
+def _simple_blend(
+    index: int,
+    name: str,
+    shader: str,
+    ints: dict,
+    vectors: dict,
+    textures: dict,
+    base_factor: tuple[float, ...],
+    material: dict[str, Any],
+) -> MaterialSpec | None:
+    """
+    csgo_simple_2way_blend (VRF complex.frag, simple_blend_common): two complex layers blended by
+    smoothstep(mask - softness, mask + softness, blend.r) with the mask from g_tMask.r and the softness from
+    blend.a. With F_ENABLE_TINT_MASKS the vertex tint is masked per layer by g_tTintMask.r / .g, otherwise it
+    tints the whole surface.
+    """
+    color_a = textures.get("g_tColorA")
+    color_b = textures.get("g_tColorB")
+    if not color_a or not color_b:
+        return None
+    tint_mask = _tex(textures, "g_tTintMask") if int(ints.get("F_ENABLE_TINT_MASKS", 0)) == 1 else None
+
+    def layer(color: str, normal: str | None, channel: int, blend_mask: str | None) -> LayerBake:
+        return LayerBake(
+            kind="complex",
+            color=color,
+            normal=normal,
+            ao=_tex(textures, "g_tAmbientOcclusion"),
+            tint_mask=tint_mask,
+            tint_mask_channel=channel,
+            blend_mask=blend_mask,
+            ao_source="ao.r",
+            mask_alpha="blendmask.r" if blend_mask else "none",
+        )
+
+    layers = [
+        layer(color_a, textures.get("g_tNormalA"), 0, None),
+        # The blend mask rides in layer 2's mask alpha: both sample texCoordB.
+        layer(color_b, textures.get("g_tNormalB"), 1, _tex(textures, "g_tMask")),
+    ]
+    color_tint_linear = _srgb_to_linear(np.array(_v(vectors, "g_vColorTint", (1.0, 1.0, 1.0))))
+    tint = np.clip(np.array(base_factor[:3]), 0.0, 4.0) if base_factor[:3] != (1.0, 1.0, 1.0) else color_tint_linear
+    params: dict[str, Any] = {
+        "simpleBlend": True,
+        # The blend path multiplies by vertex paint x vertexTint, masked by each layer's tint mask.
+        "vertexTint": [float(x) for x in tint],
+        "modelTintAmount": 0.0,
+        "modelTintLayers": [0.0, 0.0],
+        "blendSoftness": 0.0,
+        "vertexColorMode": [0, 0],
+        "paintVertexColors": int(ints.get("F_PAINT_VERTEX_COLORS", 0)) == 1,
+        "vertexPaint": _complex_vertex_paint(shader, ints),
+    }
+    return MaterialSpec(
+        index=index,
+        name=name,
+        shader=shader,
+        family=BLEND,
+        layers=layers,
+        double_sided=int(ints.get("F_RENDER_BACKFACES", 0)) == 1 or material.get("doubleSided", False),
+        params=params,
+        uv_scale_axes=(
+            int(ints.get("g_nScaleTexCoordUByModelScaleAxis", 0)),
+            int(ints.get("g_nScaleTexCoordVByModelScaleAxis", 0)),
+        ),
+        uv2_scale_axes=(
             int(ints.get("g_nScaleTexCoordUByModelScaleAxis", 0)),
             int(ints.get("g_nScaleTexCoordVByModelScaleAxis", 0)),
         ),
