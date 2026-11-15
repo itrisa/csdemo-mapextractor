@@ -225,7 +225,11 @@ cs2/index.json                  the current packages (Cache-Control: no-cache)
 cs2/maps/<map>/<digest>/...     one cs2render package per map (immutable)
 cs2/weapons/<digest>/...        the cs2weapons package (immutable)
 cs2/sounds/<digest>/...         the cs2sounds package (immutable)
+cs2/particles/<digest>/...      the grenade particle package (immutable)
 ```
+
+The particle package is built outside CI for now and uploaded with `publish --particles-dir`. A run
+without it keeps the published version and doesn't mark the bake `+partial`.
 
 `<digest>` is derived from the package's file paths and contents, so an unchanged package keeps its
 URL and isn't uploaded again. `index.json` gives each package's `path` relative to itself, with its

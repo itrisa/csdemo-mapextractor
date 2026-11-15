@@ -1,4 +1,4 @@
-"""Publish the CS2 render packages (maps, weapons, sounds) to R2, keeping one version of each.
+"""Publish the CS2 render packages (maps, weapons, sounds, particles) to R2, keeping one version of each.
 
 Bucket layout:
 
@@ -6,6 +6,7 @@ Bucket layout:
     cs2/maps/<map>/<digest>/...     one cs2render package per map
     cs2/weapons/<digest>/...        the cs2weapons package
     cs2/sounds/<digest>/...         the cs2sounds package
+    cs2/particles/<digest>/...      the grenade particle package (not baked in CI yet, see OPTIONAL_KINDS)
 
 <digest> is derived from a package's files, so an unchanged package is not uploaded again and every
 file under it can be cached as immutable. Packages are uploaded first, then the index, then every
@@ -35,7 +36,10 @@ CONTENT_TYPES = {
     ".ctex": "application/octet-stream",
     ".glb": "model/gltf-binary",
     ".json": "application/json",
+    ".rg8": "application/octet-stream",
 }
+# Packages a CI bake does not produce: kept when still published, without marking the bake partial.
+OPTIONAL_KINDS = ("particles",)
 IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 # deleted versions must not be served from a cached index
 INDEX_CACHE = "no-cache"
@@ -45,7 +49,7 @@ _DIGEST_LENGTH = 20
 
 @dataclass(frozen=True)
 class Package:
-    kind: str  # "maps/<map>", "weapons" or "sounds"
+    kind: str  # "maps/<map>", "weapons", "sounds" or "particles"
     files: dict[str, tuple[Path, str]]  # relative path -> (file, sha256)
     digest: str
 
@@ -168,6 +172,7 @@ def publish(
     bake_key: str,
     expected_maps: Sequence[str] = (),
     workers: int = 8,
+    particles: Package | None = None,
 ) -> dict[str, Any]:
     """Uploads changed packages, replaces the index, then deletes everything else under cs2/.
 
@@ -196,21 +201,22 @@ def publish(
             carried.append(f"maps/{name}")
         else:
             missing.append(f"maps/{name}")
+    kept_optional: list[str] = []
     singles: dict[str, Any] = {}
-    for kind, package in (("weapons", weapons), ("sounds", sounds)):
+    for kind, package in (("weapons", weapons), ("sounds", sounds), ("particles", particles)):
         if package is not None:
             singles[kind] = package.entry()
         elif still_published(previous.get(kind)):
             singles[kind] = previous[kind]
-            carried.append(kind)
-        else:
+            (kept_optional if kind in OPTIONAL_KINDS else carried).append(kind)
+        elif kind not in OPTIONAL_KINDS:
             missing.append(kind)
     if not map_entries:
         raise RuntimeError("refusing to publish an index without any map")
 
     uploads = []
     unchanged = []
-    for package in [*maps.values(), *(p for p in (weapons, sounds) if p is not None)]:
+    for package in [*maps.values(), *(p for p in (weapons, sounds, particles) if p is not None)]:
         pending = [
             (PREFIX + package.path + relative, path, digest)
             for relative, (path, digest) in package.files.items()
@@ -256,6 +262,7 @@ def publish(
         "uploaded_bytes": sum(path.stat().st_size for _, path, _ in uploads),
         "unchanged": unchanged,
         "carried_over": carried,
+        "kept": kept_optional,
         "missing": missing,
         "deleted": len(stale),
     }
@@ -281,6 +288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     publish_parser.add_argument("--maps-dir", type=Path, help="directory of cs2render packages, one per map")
     publish_parser.add_argument("--weapons-dir", type=Path)
     publish_parser.add_argument("--sounds-dir", type=Path)
+    publish_parser.add_argument("--particles-dir", type=Path, help="particle package; kept as published if omitted")
     publish_parser.add_argument("--expected-maps", nargs="*", default=[], help="maps to keep published if not rebuilt")
     publish_parser.add_argument("--steam-build-id", required=True)
     publish_parser.add_argument("--bake-key", required=True)
@@ -292,6 +300,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(current_key(bucket))
         return 0
     maps, weapons, sounds = collect(arguments.maps_dir, arguments.weapons_dir, arguments.sounds_dir)
+    particles_dir = arguments.particles_dir
+    particles = load_package("particles", particles_dir, "particles.json") if particles_dir and particles_dir.is_dir() else None
     report = publish(
         bucket,
         maps,
@@ -301,6 +311,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         bake_key=arguments.bake_key,
         expected_maps=arguments.expected_maps,
         workers=arguments.workers,
+        particles=particles,
     )
     print(json.dumps(report, indent=2))
     return 0

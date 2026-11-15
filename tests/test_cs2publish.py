@@ -120,6 +120,29 @@ class Cs2PublishTests(unittest.TestCase):
             P.publish(self.bucket, {}, None, None, steam_build_id="1", bake_key="k", expected_maps=["de_inferno"])
         self.assertEqual(self.bucket.objects, {})
 
+    def test_particles_are_kept_without_marking_the_bake_partial(self):
+        out = self._bake("a", {"de_inferno": b"i1"})
+        _write(out / "cs2particles", {"particles.json": b"{}", "textures/fire.ctex": b"f", "textures/noise.rg8": b"n"})
+        maps, weapons, sounds = P.collect(out / "cs2maps", out / "cs2weapons", out / "cs2sounds")
+        particles = P.load_package("particles", out / "cs2particles", "particles.json")
+        P.publish(self.bucket, maps, weapons, sounds, steam_build_id="1", bake_key="k1", expected_maps=["de_inferno"], particles=particles)
+        entry = self.bucket.get_json(P.INDEX_KEY)["particles"]
+        self.assertRegex(entry["path"], r"^particles/[0-9a-f]{20}/$")
+        self.assertEqual(self.bucket.headers[f"cs2/{entry['path']}textures/noise.rg8"][0], "application/octet-stream")
+
+        report = self._publish(self._bake("b", {"de_inferno": b"i2"}), expected=("de_inferno",), key="k2")
+        self.assertEqual(self.bucket.get_json(P.INDEX_KEY)["particles"], entry)
+        self.assertEqual(report["kept"], ["particles"])
+        self.assertEqual(report["carried_over"], [])
+        self.assertIn(f"cs2/{entry['path']}particles.json", self.bucket.objects)
+        self.assertEqual(P.current_key(self.bucket), "k2")
+
+    def test_unpublished_particles_do_not_block_a_complete_bake(self):
+        report = self._publish(self._bake("a", {"de_inferno": b"i1"}), expected=("de_inferno",))
+        self.assertNotIn("particles", self.bucket.get_json(P.INDEX_KEY))
+        self.assertEqual(report["missing"], [])
+        self.assertEqual(P.current_key(self.bucket), "k1")
+
     def test_malformed_previous_entry_is_not_carried_over(self):
         self.bucket.objects[P.INDEX_KEY] = json.dumps({"maps": {"de_mirage": {"path": ""}}}).encode()
         report = self._publish(self._bake("a", {"de_inferno": b"i1"}))
