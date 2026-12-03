@@ -1,4 +1,4 @@
-"""Publish the CS2 render packages (maps, weapons, sounds, particles) to R2, keeping one version of each.
+"""Publish the CS2 render packages (maps, weapons, sounds, effects, particles) to R2, keeping one version of each.
 
 Bucket layout:
 
@@ -6,6 +6,7 @@ Bucket layout:
     cs2/maps/<map>/<digest>/...     one cs2render package per map
     cs2/weapons/<digest>/...        the cs2weapons package
     cs2/sounds/<digest>/...         the cs2sounds package
+    cs2/effects/<digest>/...        the cs2effects package (textures the client's effects read)
     cs2/particles/<digest>/...      the grenade particle package (not baked in CI yet, see OPTIONAL_KINDS)
 
 <digest> is derived from a package's files, so an unchanged package is not uploaded again and every
@@ -49,7 +50,7 @@ _DIGEST_LENGTH = 20
 
 @dataclass(frozen=True)
 class Package:
-    kind: str  # "maps/<map>", "weapons", "sounds" or "particles"
+    kind: str  # "maps/<map>", "weapons", "sounds", "effects" or "particles"
     files: dict[str, tuple[Path, str]]  # relative path -> (file, sha256)
     digest: str
 
@@ -173,6 +174,7 @@ def publish(
     expected_maps: Sequence[str] = (),
     workers: int = 8,
     particles: Package | None = None,
+    effects: Package | None = None,
 ) -> dict[str, Any]:
     """Uploads changed packages, replaces the index, then deletes everything else under cs2/.
 
@@ -203,7 +205,7 @@ def publish(
             missing.append(f"maps/{name}")
     kept_optional: list[str] = []
     singles: dict[str, Any] = {}
-    for kind, package in (("weapons", weapons), ("sounds", sounds), ("particles", particles)):
+    for kind, package in (("weapons", weapons), ("sounds", sounds), ("effects", effects), ("particles", particles)):
         if package is not None:
             singles[kind] = package.entry()
         elif still_published(previous.get(kind)):
@@ -216,7 +218,7 @@ def publish(
 
     uploads = []
     unchanged = []
-    for package in [*maps.values(), *(p for p in (weapons, sounds, particles) if p is not None)]:
+    for package in [*maps.values(), *(p for p in (weapons, sounds, effects, particles) if p is not None)]:
         pending = [
             (PREFIX + package.path + relative, path, digest)
             for relative, (path, digest) in package.files.items()
@@ -288,6 +290,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     publish_parser.add_argument("--maps-dir", type=Path, help="directory of cs2render packages, one per map")
     publish_parser.add_argument("--weapons-dir", type=Path)
     publish_parser.add_argument("--sounds-dir", type=Path)
+    publish_parser.add_argument("--effects-dir", type=Path)
     publish_parser.add_argument("--particles-dir", type=Path, help="particle package; kept as published if omitted")
     publish_parser.add_argument("--expected-maps", nargs="*", default=[], help="maps to keep published if not rebuilt")
     publish_parser.add_argument("--steam-build-id", required=True)
@@ -302,6 +305,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     maps, weapons, sounds = collect(arguments.maps_dir, arguments.weapons_dir, arguments.sounds_dir)
     particles_dir = arguments.particles_dir
     particles = load_package("particles", particles_dir, "particles.json") if particles_dir and particles_dir.is_dir() else None
+    effects_dir = arguments.effects_dir
+    effects = load_package("effects", effects_dir, "effects.json") if effects_dir and effects_dir.is_dir() else None
     report = publish(
         bucket,
         maps,
@@ -312,6 +317,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         expected_maps=arguments.expected_maps,
         workers=arguments.workers,
         particles=particles,
+        effects=effects,
     )
     print(json.dumps(report, indent=2))
     return 0

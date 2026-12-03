@@ -51,12 +51,15 @@ class Cs2PublishTests(unittest.TestCase):
             _write(out / "cs2maps" / map_name, {"map.json": b"{}", "geo/c0.glb": chunk, "tex/a.ctex": b"t"})
         _write(out / "cs2weapons", {"manifest.json": b"{}", "world/ak47.glb": weapons})
         _write(out / "cs2sounds", {"sounds.json": b"{}", "core.bin": sounds, "maps/de_inferno.json": b"{}"})
+        _write(out / "cs2effects", {"effects.json": b"{}", "textures/smoke_noise.rg8": b"n"})
         return out
 
-    def _publish(self, out: Path, expected=("de_inferno", "de_mirage"), key="k1"):
+    def _publish(self, out: Path, expected=("de_inferno", "de_mirage"), key="k1", with_effects=True):
         maps, weapons, sounds = P.collect(out / "cs2maps", out / "cs2weapons", out / "cs2sounds")
+        effects = P.load_package("effects", out / "cs2effects", "effects.json") if with_effects else None
         return P.publish(
-            self.bucket, maps, weapons, sounds, steam_build_id="1", bake_key=key, expected_maps=expected, workers=2
+            self.bucket, maps, weapons, sounds, steam_build_id="1", bake_key=key, expected_maps=expected, workers=2,
+            effects=effects,
         )
 
     def test_first_publish_uploads_packages_and_index(self):
@@ -68,7 +71,7 @@ class Cs2PublishTests(unittest.TestCase):
         self.assertRegex(inferno, r"^maps/de_inferno/[0-9a-f]{20}/$")
         self.assertIn(f"cs2/{inferno}geo/c0.glb", self.bucket.objects)
         self.assertIn(f"cs2/{index['sounds']['path']}maps/de_inferno.json", self.bucket.objects)
-        self.assertEqual(report["uploaded"], 3 + 3 + 2 + 3)
+        self.assertEqual(report["uploaded"], 3 + 3 + 2 + 3 + 2)
         self.assertEqual(report["deleted"], 0)
         self.assertEqual(self.bucket.headers[f"cs2/{inferno}geo/c0.glb"], ("model/gltf-binary", P.IMMUTABLE_CACHE))
         self.assertEqual(self.bucket.headers[P.INDEX_KEY], ("application/json", "no-cache"))
@@ -83,7 +86,7 @@ class Cs2PublishTests(unittest.TestCase):
         new = self.bucket.get_json(P.INDEX_KEY)
         self.assertNotEqual(old["maps"]["de_inferno"]["path"], new["maps"]["de_inferno"]["path"])
         self.assertEqual(old["maps"]["de_mirage"], new["maps"]["de_mirage"])
-        self.assertEqual(sorted(report["unchanged"]), ["maps/de_mirage", "sounds", "weapons"])
+        self.assertEqual(sorted(report["unchanged"]), ["effects", "maps/de_mirage", "sounds", "weapons"])
         self.assertEqual(report["deleted"], 3)
         self.assertFalse(any(key.startswith("cs2/" + old["maps"]["de_inferno"]["path"]) for key in self.bucket.objects))
         self.assertEqual(self.bucket.puts[-1], P.INDEX_KEY)
@@ -112,7 +115,7 @@ class Cs2PublishTests(unittest.TestCase):
         maps, _, _ = P.collect(self.root / "a" / "cs2maps", self.root / "none", self.root / "none")
         report = P.publish(self.bucket, maps, None, None, steam_build_id="2", bake_key="k2", expected_maps=["de_inferno"])
         after = self.bucket.get_json(P.INDEX_KEY)
-        self.assertEqual(sorted(report["carried_over"]), ["sounds", "weapons"])
+        self.assertEqual(sorted(report["carried_over"]), ["effects", "sounds", "weapons"])
         self.assertEqual((after["weapons"], after["sounds"]), (before["weapons"], before["sounds"]))
 
     def test_refuses_to_publish_without_maps(self):
@@ -136,6 +139,19 @@ class Cs2PublishTests(unittest.TestCase):
         self.assertEqual(report["carried_over"], [])
         self.assertIn(f"cs2/{entry['path']}particles.json", self.bucket.objects)
         self.assertEqual(P.current_key(self.bucket), "k2")
+
+    def test_effects_are_published_and_carried_over_like_weapons(self):
+        self._publish(self._bake("a", {"de_inferno": b"i1"}), expected=("de_inferno",))
+        entry = self.bucket.get_json(P.INDEX_KEY)["effects"]
+        self.assertRegex(entry["path"], r"^effects/[0-9a-f]{20}/$")
+        self.assertIn(f"cs2/{entry['path']}textures/smoke_noise.rg8", self.bucket.objects)
+        self.assertEqual(P.current_key(self.bucket), "k1")
+
+        # a bake whose effects target failed keeps the published package and stays partial, so it is retried
+        report = self._publish(self._bake("b", {"de_inferno": b"i2"}), expected=("de_inferno",), key="k2", with_effects=False)
+        self.assertEqual(self.bucket.get_json(P.INDEX_KEY)["effects"], entry)
+        self.assertEqual(report["carried_over"], ["effects"])
+        self.assertEqual(P.current_key(self.bucket), "k2+partial")
 
     def test_unpublished_particles_do_not_block_a_complete_bake(self):
         report = self._publish(self._bake("a", {"de_inferno": b"i1"}), expected=("de_inferno",))

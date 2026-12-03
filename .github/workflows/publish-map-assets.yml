@@ -61,14 +61,14 @@ jobs:
           # the CS2 packages are rebaked when the game or the code that bakes them changes
           code="$({
             git ls-tree -r HEAD -- \
-              extractor/cs2render extractor/cs2sounds extractor/cs2weapons.py extractor/source2viewer.py \
-              extractor/cli.py weapon-bake scripts/build_source2viewer_cs2.sh \
+              extractor/cs2render extractor/cs2sounds extractor/cs2weapons.py extractor/cs2effects.py extractor/source2viewer.py \
+              extractor/cli.py weapon-bake scripts/build_source2viewer_cs2.sh scripts/install_source2viewer_effects.sh \
               requirements/ci-build.txt requirements/ci-runtime.txt requirements/ci-cs2.txt
             echo "${CS2_MAPS}"
           } | sha256sum | cut -c1-16)"
           echo "cs2_bake_key=${build_id}-${code}" >> "${GITHUB_OUTPUT}"
-          # one parallel bake job per map, plus weapons and sounds
-          targets="$(jq -cn --arg maps "${CS2_MAPS}" '$maps | split(" ") | map(select(. != "")) + ["weapons", "sounds"]')"
+          # one parallel bake job per map, plus weapons, sounds and effects
+          targets="$(jq -cn --arg maps "${CS2_MAPS}" '$maps | split(" ") | map(select(. != "")) + ["weapons", "sounds", "effects"]')"
           echo "cs2_targets=${targets}" >> "${GITHUB_OUTPUT}"
 
   gate:
@@ -512,7 +512,13 @@ jobs:
           done
 
       - name: Build Source2Viewer CLI
+        if: matrix.target != 'effects'
         run: bash scripts/build_source2viewer_cs2.sh
+
+      # the pinned build predates 21.2, which is the first CLI that decodes the smoke noise volume
+      - name: Install Source2Viewer CLI for effects
+        if: matrix.target == 'effects'
+        run: bash scripts/install_source2viewer_effects.sh
 
       - name: Bake ${{ matrix.target }}
         shell: bash
@@ -536,6 +542,12 @@ jobs:
               python -m extractor.cli cs2sounds --cs2-dir "${game}" --source2viewer "${s2v}" --maps ${CS2_MAPS} \
                 --output-dir "${work}/package" --work-dir "${work}/cache"
               package=out/cs2/sounds
+              ;;
+            effects)
+              python -m extractor.cli cs2effects --cs2-dir "${game}" \
+                --source2viewer "${GITHUB_WORKSPACE}/tools/source2viewer-effects/Source2Viewer-CLI" \
+                --output-dir "${work}/package" --work-dir "${work}/export"
+              package=out/cs2/effects
               ;;
             *)
               python -m extractor.cli cs2render --cs2-dir "${game}" --source2viewer "${s2v}" --map "${TARGET_NAME}" \
@@ -599,6 +611,7 @@ jobs:
             --maps-dir out/cs2/maps \
             --weapons-dir out/cs2/weapons \
             --sounds-dir out/cs2/sounds \
+            --effects-dir out/cs2/effects \
             --expected-maps ${CS2_MAPS} \
             --steam-build-id "${{ needs.version.outputs.build_id }}" \
             --bake-key "${{ needs.version.outputs.cs2_bake_key }}" | tee out/cs2-publish.json

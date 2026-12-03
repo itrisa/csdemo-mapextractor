@@ -215,9 +215,24 @@ The command writes to `out\cs2sounds` and caches decoded and encoded sounds in
 `out\cs2sounds-work`. Host the output as the client's `VITE_CS2_SOUNDS_URL`, or copy it to
 the client's `public/cs2sounds/` for development.
 
+## CS2 effects
+
+`cs2effects` bakes the game textures csdemo-client's effects read that belong to no other package:
+
+| Output | Contents |
+|---|---|
+| `effects.json` | Each file's source resource and shape. |
+| `textures/smoke_noise.rg8` | The smoke volume's noise: the volume texture `materials/dev/smoke_volume.vmat` binds to `g_tSmokeNoiseTex` (`worley_perlin`, 128³ BC5), as gzipped RG8 bytes, x fastest, then y, then z (2.6 MB). The texture is found through the material, so a renamed texture follows it. |
+
+```powershell
+csdemo-mapextractor cs2effects --cs2-dir "C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive"
+```
+
+The command writes to `out\cs2effects` and keeps Source2Viewer's slice export in `out\cs2effects-work`.
+
 ## Publishing the CS2 packages
 
-The publish workflow also bakes the CS2 render packages, weapons and sounds and hosts them under
+The publish workflow also bakes the CS2 render packages, weapons, sounds and effects and hosts them under
 `cs2/` in the same bucket, next to the classic release:
 
 ```text
@@ -225,6 +240,7 @@ cs2/index.json                  the current packages (Cache-Control: no-cache)
 cs2/maps/<map>/<digest>/...     one cs2render package per map (immutable)
 cs2/weapons/<digest>/...        the cs2weapons package (immutable)
 cs2/sounds/<digest>/...         the cs2sounds package (immutable)
+cs2/effects/<digest>/...        the cs2effects package (immutable)
 cs2/particles/<digest>/...      the grenade particle package (immutable)
 ```
 
@@ -240,12 +256,13 @@ deletes every other key under `cs2/`, so the bucket holds one version of each pa
 bake (it keeps its published version), so the next scheduled run tries again.
 
 The `cs2-bake` jobs run when the Steam build or the bake code changes (the `bake` key is the
-build id plus a digest of `extractor/cs2render`, `extractor/cs2sounds`, `extractor/cs2weapons.py`,
-`extractor/cli.py`, `weapon-bake`, the Source2Viewer build script and the requirements). There is one job per map,
-plus one for weapons and one for sounds; each downloads CS2 on its own runner, so they bake in
+build id plus a digest of `extractor/cs2render`, `extractor/cs2sounds`, `extractor/cs2weapons.py`, `extractor/cs2effects.py`,
+`extractor/cli.py`, `weapon-bake`, the Source2Viewer build and install scripts and the requirements). There is one job per map,
+plus one each for weapons, sounds and effects; each downloads CS2 on its own runner, so they bake in
 parallel. A target whose job fails keeps its published version. Each job builds Source2Viewer-CLI
 from a pinned commit (`scripts/build_source2viewer_cs2.sh`), because the bakes rely on export fixes
-that aren't in a release yet, and encodes BC6H without texconv. Run the workflow with `target`
+that aren't in a release yet, and encodes BC6H without texconv. The effects job installs the 21.2 release
+instead (`scripts/install_source2viewer_effects.sh`): the pinned build can't decode the smoke noise volume. Run the workflow with `target`
 `classic` or `cs2` to check only one of the two, and with `force` to rebuild regardless.
 
 ## License

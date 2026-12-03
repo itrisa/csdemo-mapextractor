@@ -191,7 +191,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     sounds_parser.add_argument("--ffmpeg", default=os.environ.get("FFMPEG", "ffmpeg"), help="ffmpeg with libopus")
     sounds_parser.add_argument("--ambience-kbps", type=int, default=16, help="Opus bitrate of soundscape beds and music")
 
+    effects_parser = subparsers.add_parser(
+        "cs2effects", help="bake the textures the web client's effects read (the smoke volume's noise)"
+    )
+    effects_parser.add_argument("--cs2-dir", type=Path, required=True)
+    effects_parser.add_argument("--output-dir", type=Path, default=Path("out") / "cs2effects")
+    effects_parser.add_argument("--work-dir", type=Path, help="export cache (default <output-dir>/../cs2effects-work)")
+    effects_parser.add_argument("--source2viewer", type=Path)
+
     arguments = parser.parse_args(argv)
+    if arguments.command == "cs2effects":
+        from . import cs2effects
+
+        report = cs2effects.build(
+            source2viewer.resolve(arguments.source2viewer),
+            arguments.cs2_dir,
+            arguments.output_dir,
+            arguments.work_dir or arguments.output_dir.parent / "cs2effects-work",
+        )
+        print(json.dumps(report, indent=2))
+        return 0
     if arguments.command == "cs2sounds":
         from . import cs2sounds
 
