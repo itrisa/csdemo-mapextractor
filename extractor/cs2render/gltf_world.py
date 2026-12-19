@@ -275,25 +275,37 @@ class GltfWorld:
         # layout follows the material, so a material that reads a secondary uv always has it as TEXCOORD_1.
         # The lightmap set lies in [0, 1]; an all-zero range means no baked lighting. Some meshes carry an unused
         # secondary uv, which the range test keeps from being read as a lightmap, and some carry an unused extra
-        # [0, 1] set after the lightmap one, which only the lightmap's chart layout can tell apart.
+        # [0, 1] set after the lightmap one, which only the lightmap's chart layout can tell apart. Aggregate
+        # meshes share one vertex buffer across lightmapped and probe-lit fragments, so check the primitive's
+        # own `used` vertices rather than trusting the whole accessor's min/max.
         secondary = _uses_secondary_uv(self.materials[primitive["material"]])
-        candidates = [] if probe_lit else [
-            name for _, name in texcoords[2 if secondary else 1 :] if self._lightmap_range(attributes[name])
-        ]
+        candidates: list[tuple[str, np.ndarray]] = []
+        if not probe_lit:
+            for _, name in texcoords[2 if secondary else 1 :]:
+                if not self._lightmap_range(attributes[name]):
+                    continue
+                uv = take(name)
+                if uv is None or len(uv) == 0:
+                    continue
+                lo = float(uv.min())
+                hi = float(uv.max())
+                if (lo != 0.0 or hi != 0.0) and lo >= -_LIGHTMAP_UV_EPSILON and hi <= 1.0 + _LIGHTMAP_UV_EPSILON:
+                    candidates.append((name, uv))
         last_name = texcoords[-1][1] if texcoords else None
         lightmap_name = None
         lightmap_uv = None
-        if candidates == [last_name]:
-            lightmap_name = last_name
-            lightmap_uv = take(last_name)
+        if len(candidates) == 1 and candidates[0][0] == last_name:
+            lightmap_name, lightmap_uv = candidates[0]
         elif candidates:
-            options = [(name, take(name)) for name in candidates]
-            scores = [self._chart_score(uv, remapped) for _, uv in options]
-            best = max(range(len(options)), key=lambda i: (scores[i], i))
-            if options[best][0] == last_name or scores[best] >= _CHART_MATCH_MIN:
-                lightmap_name, lightmap_uv = options[best]
-            elif last_name in candidates:
-                lightmap_name, lightmap_uv = options[candidates.index(last_name)]
+            scores = [self._chart_score(uv, remapped) for _, uv in candidates]
+            best = max(range(len(candidates)), key=lambda i: (scores[i], i))
+            if candidates[best][0] == last_name or scores[best] >= _CHART_MATCH_MIN:
+                lightmap_name, lightmap_uv = candidates[best]
+            else:
+                for name, uv in candidates:
+                    if name == last_name:
+                        lightmap_name, lightmap_uv = name, uv
+                        break
         uv1 = None
         rest = [name for _, name in texcoords[1:] if name != lightmap_name]
         if rest:

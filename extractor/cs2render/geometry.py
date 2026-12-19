@@ -36,7 +36,7 @@ import numpy as np
 
 from . import meshopt_native
 from .gltf_world import Primitive
-from .materials import BLEND, PAINT_NONE, PAINT_OVERLAY, PAINT_SRGB, TRANSLUCENT, MaterialSpec
+from .materials import BLEND, PAINT_NONE, PAINT_OVERLAY, PAINT_SRGB, TRANSLUCENT, WORLD_SURFACE_SHADERS, MaterialSpec
 from .probes import ProbeVolumes, encode_rgbm
 from .textures import srgb_to_linear
 
@@ -78,6 +78,7 @@ class Piece:
     positions: np.ndarray  # float64
     streams: dict[str, np.ndarray]
     indices: np.ndarray  # uint32 local
+    keep_exact: bool = False  # skip far-LOD simplification (world walls/floors, decals, depth-biased overlays)
     lod: np.ndarray | None = None  # far LOD indices over the same vertices; None when it would not reduce
     lod_done: bool = False
 
@@ -125,6 +126,35 @@ def _apply_uv_scale(uv: np.ndarray, axes: tuple[int, int], node_scale: np.ndarra
     return out
 
 
+def _transform_uv(
+    uv: np.ndarray,
+    scale: tuple[float, float],
+    offset: tuple[float, float],
+    center: tuple[float, float],
+    rotation_deg: float,
+) -> np.ndarray:
+    """Matches Valve's RotateVector2D(scale * (uv - center), rotation) + center + offset."""
+    if scale == (1.0, 1.0) and offset == (0.0, 0.0) and rotation_deg == 0.0:
+        return uv
+    out = (uv.astype(np.float64) - np.array(center, dtype=np.float64)) * np.array(scale, dtype=np.float64)
+    if rotation_deg != 0.0:
+        rad = math.radians(rotation_deg)
+        c, s = math.cos(rad), math.sin(rad)
+        out = np.stack([out[:, 0] * c - out[:, 1] * s, out[:, 0] * s + out[:, 1] * c], axis=1)
+    return out + np.array(center, dtype=np.float64) + np.array(offset, dtype=np.float64)
+
+
+def _facing_mask(normals: np.ndarray, facing: dict[str, Any]) -> np.ndarray:
+    """Matches VRF csgo_environment.vert F_BLEND_BY_FACING_DIRECTION smoothstep(min, max, dot*0.5 + 0.5)."""
+    direction = np.array(facing["direction"], dtype=np.float64)
+    t = normals.astype(np.float64) @ direction * 0.5 + 0.5
+    lo, hi = float(facing["min"]), float(facing["max"])
+    if hi <= lo:
+        return (t >= hi).astype(np.float64)
+    x = np.clip((t - lo) / (hi - lo), 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
 def build_pieces(
     specs: list[MaterialSpec | None],
     material_key: Callable[[MaterialSpec], tuple],
@@ -135,6 +165,7 @@ def build_pieces(
     detail_nodes: set[int],
     primitives: list[Primitive],
     node_objects: dict[int, int] | None = None,
+    wetness_coverage: float = 1.0,
 ) -> list[Piece]:
     """Pieces keyed by material key + (detail, object): object is the dynamic object id (0 = static world)."""
     pieces: list[Piece] = []
@@ -145,7 +176,7 @@ def build_pieces(
             continue
         obj = node_objects.get(primitive.node, 0)
         key = material_key(spec) + (obj == 0 and primitive.node in detail_nodes, obj)
-        pieces.extend(_pieces_for(primitive, spec, key, probe_slot, probe_volumes, cell_size, origin))
+        pieces.extend(_pieces_for(primitive, spec, key, probe_slot, probe_volumes, cell_size, origin, wetness_coverage))
     return pieces
 
 
@@ -174,6 +205,7 @@ def _pieces_for(
     probe_volumes: ProbeVolumes,
     cell_size: float,
     origin: np.ndarray,
+    wetness_coverage: float = 1.0,
 ) -> list[Piece]:
     n = len(primitive.positions)
     blend = spec.family == BLEND
@@ -194,10 +226,12 @@ def _pieces_for(
     nrm = np.stack([normal_oct[:, 0], normal_oct[:, 1], flags, probe], axis=1)
 
     uv1 = _apply_uv_scale(layer_uv(primitive, spec.uv_sets[0]), spec.uv_scale_axes, primitive.node_scale)
+    uv1 = _transform_uv(uv1, spec.uv1_scale, spec.uv1_offset, spec.uv1_center, spec.uv1_rotation)
     shift = np.floor(uv1.mean(axis=0))
     uv1 = uv1 - shift
     if blend:
         uv2 = _apply_uv_scale(layer_uv(primitive, spec.uv_sets[1]), spec.uv2_scale_axes, primitive.node_scale)
+        uv2 = _transform_uv(uv2, spec.uv2_scale, spec.uv2_offset, spec.uv2_center, spec.uv2_rotation)
         uv2 = uv2 - np.floor(uv2.mean(axis=0))
         uv = np.concatenate([uv1, uv2], axis=1)
     else:
@@ -205,6 +239,17 @@ def _pieces_for(
     uv = uv.astype(np.float32).reshape(n, -1)
 
     color = vertex_paint(primitive.color, spec.params.get("vertexPaint", PAINT_NONE), n)
+    if not blend and spec.params.get("wetness") and wetness_coverage > 0.0:
+        # Non-blend chunks have no `bld` stream: pre-fold mix(1, rgb, a) into col.rgb and store wetPaint in col.a.
+        c_f = color.astype(np.float64) / 255.0
+        folded_rgb = 1.0 + (c_f[:, :3] - 1.0) * c_f[:, 3:4]
+        wet = (
+            np.clip(primitive.blend[:, 2].astype(np.float64), 0.0, 1.0)
+            if primitive.blend is not None
+            else np.zeros(n, dtype=np.float64)
+        )
+        wet = np.minimum(wet, wetness_coverage)
+        color = np.round(np.concatenate([folded_rgb, wet[:, None]], axis=1) * 255).astype(np.uint8)
     streams: dict[str, np.ndarray] = {
         "nrm": nrm,
         "uv": uv,
@@ -212,12 +257,27 @@ def _pieces_for(
         "col": color,
     }
     if blend:
-        blend_values = primitive.blend if primitive.blend is not None else np.zeros((n, 4), dtype=np.float32)
+        blend_values = (
+            primitive.blend.astype(np.float64).copy()
+            if primitive.blend is not None
+            else np.zeros((n, 4), dtype=np.float64)
+        )
+        if spec.params.get("facing2"):
+            blend_values[:, 0] *= _facing_mask(primitive.normals, spec.params["facing2"])
+        if spec.params.get("facing3"):
+            blend_values[:, 1] *= _facing_mask(primitive.normals, spec.params["facing3"])
+        if spec.params.get("wetness") and wetness_coverage > 0.0:
+            blend_values[:, 2] = np.minimum(np.clip(blend_values[:, 2], 0.0, 1.0), wetness_coverage)
+        else:
+            blend_values[:, 2] = 0.0
+        if spec.params.get("constantSoftness"):
+            blend_values[:, 3] = 0.0
         streams["bld"] = np.clip(np.round(blend_values * 255), 0, 255).astype(np.uint8)
         overlay_uv = layer_uv(primitive, spec.overlay_uv_set)
         overlay_uv = overlay_uv - np.floor(overlay_uv.mean(axis=0))
         streams["ovl"] = overlay_uv.astype(np.float32).reshape(n, 2)
 
+    keep_exact = spec.family == TRANSLUCENT or spec.depth_bias or spec.shader in WORLD_SURFACE_SHADERS
     pieces = []
     for part in _split_by_vertex_budget(primitive.indices, MAX_VERTICES):
         used, local = np.unique(part, return_inverse=True)
@@ -229,6 +289,7 @@ def _pieces_for(
                 positions=primitive.positions[used],
                 streams={name: data[used] for name, data in streams.items()},
                 indices=local.astype(np.uint32),
+                keep_exact=keep_exact,
             )
         )
     return pieces
@@ -240,7 +301,7 @@ def _simplified_indices(piece: Piece, error: float, attribute_scale: float, lock
     `lock_border`, open borders (seams with neighbouring pieces) stay exact; without it they may move by up to
     `error`. `attribute_scale` relaxes how much UV, lightmap and paint changes count against the error.
     """
-    if error <= 0 or piece.key[0] == TRANSLUCENT or len(piece.indices) < 3 * 16:
+    if error <= 0 or piece.keep_exact or piece.key[0] == TRANSLUCENT or len(piece.indices) < 3 * 16:
         return None
     streams = piece.streams
     normal = (streams["nrm"][:, :2].astype(np.float32) - 128.0) / 127.0

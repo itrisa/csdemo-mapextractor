@@ -427,3 +427,205 @@ class BindPoseTests(unittest.TestCase):
             np.testing.assert_allclose(corrections["door.door_body"] @ [0, 0, 1, 0], [1, 0, 0, 0], atol=1e-6)
             half = float(np.sqrt(0.5))
             self.assertEqual(corrections_from_gltf(self._model(Path(folder), [0.0, -half, 0.0, half])), {})
+
+
+class LightmappedBlendAndDepthBiasTests(unittest.TestCase):
+    def _blend_material(self, ints: dict, floats: dict | None = None, vectors: dict | None = None) -> dict:
+        return {
+            "name": "wall_blend",
+            "extras": {
+                "vmat": {
+                    "Name": "materials/de_dust/hr_dust/hr_dust_blend_plaster.vmat",
+                    "ShaderName": "csgo_lightmappedgeneric.vfx",
+                    "IntParams": {"F_LAYERS": 1, **ints},
+                    "FloatParams": floats or {},
+                    "VectorParams": vectors or {},
+                    "TextureParams": {
+                        "g_tColor": "layer1.vtex",
+                        "g_tLayer1NormalRoughness": "n1.vtex",
+                        "g_tLayer2Color": "layer2.vtex",
+                        "g_tLayer2NormalRoughness": "n2.vtex",
+                        "g_tBlendModulation": "mod.vtex",
+                    },
+                }
+            },
+        }
+
+    def test_fancy_blending_2_uses_green_mask_and_constant_softness(self):
+        from extractor.cs2render.build import FLAG_MOD_SOFTNESS, FLAG_SIMPLE_BLEND, material_table
+
+        spec = M.classify(
+            0,
+            self._blend_material(
+                {"F_FANCY_BLENDING": 2, "F_TEXTURETRANSFORMS": 1},
+                floats={"g_flBlendSoftness": 0.013},
+                vectors={"g_vLayer2TexCoordScale": [2.0, 2.0, 0.0, 0.0]},
+            ),
+        )
+        self.assertEqual(spec.family, M.BLEND)
+        self.assertEqual((spec.layers[0].mask_alpha, spec.layers[1].mask_alpha), ("none", "blendmask.g"))
+        self.assertAlmostEqual(spec.params["blendSoftness"], 0.013)
+        self.assertTrue(spec.params["simpleBlend"])
+        self.assertFalse(spec.params["modSoftness"])
+        self.assertTrue(spec.params["constantSoftness"])
+        self.assertEqual(spec.uv2_scale, (2.0, 2.0))
+        assignment = {spec.layers[0].key: ("o512", 0), spec.layers[1].key: ("o512", 1)}
+        flags = int(material_table([spec], assignment, {})[0, 0, 3])
+        self.assertTrue(flags & FLAG_SIMPLE_BLEND)
+        self.assertFalse(flags & FLAG_MOD_SOFTNESS)
+
+    def test_fancy_blending_1_packs_per_pixel_softness_into_layer1_mask(self):
+        from extractor.cs2render.build import FLAG_MOD_SOFTNESS, FLAG_SIMPLE_BLEND, material_table
+
+        spec = M.classify(0, self._blend_material({"F_FANCY_BLENDING": 1}))
+        self.assertEqual(spec.family, M.BLEND)
+        self.assertEqual((spec.layers[0].mask_alpha, spec.layers[1].mask_alpha), ("blendmask.r", "blendmask.g"))
+        self.assertEqual((spec.layers[0].blend_mask, spec.layers[1].blend_mask), ("mod.vtex", "mod.vtex"))
+        self.assertTrue(spec.params["modSoftness"])
+        assignment = {spec.layers[0].key: ("o512", 0), spec.layers[1].key: ("o512", 1)}
+        flags = int(material_table([spec], assignment, {})[0, 0, 3])
+        self.assertTrue(flags & FLAG_SIMPLE_BLEND)
+        self.assertTrue(flags & FLAG_MOD_SOFTNESS)
+
+    def test_depth_bias_alphatest_and_world_surface_skip_lod(self):
+        from extractor.cs2render import geometry as geo
+
+        mat = _material("csgo_vertexlitgeneric.vfx", {"F_ALPHA_TEST": 1, "F_DEPTH_BIAS": 1})
+        spec = M.classify(0, mat)
+        self.assertEqual(spec.family, M.ALPHATEST)
+        self.assertTrue(spec.depth_bias)
+
+        piece = geo.Piece(
+            material=0,
+            key=(M.ALPHATEST, False, "a128", "", True, False, 0),
+            cell=(0, 0),
+            positions=np.zeros((60, 3), dtype=np.float64),
+            streams={},
+            indices=np.arange(60, dtype=np.uint32),
+            keep_exact=True,
+        )
+        self.assertIsNone(geo._simplified_indices(piece, error=4.0, attribute_scale=0.25, lock_border=False))
+
+    def test_bake_mask_reads_green_and_alpha_blend_modulation_channels(self):
+        import tempfile
+        from PIL import Image
+        from extractor.cs2render import textures as tx
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            mod = np.zeros((4, 4, 4), dtype=np.uint8)
+            mod[..., 0] = 51   # 0.2
+            mod[..., 1] = 153  # 0.6
+            mod[..., 3] = 204  # 0.8
+            Image.fromarray(mod, "RGBA").save(Path(folder) / "mod.png")
+            source = tx.TextureSource(Path(folder))
+            for role, expected in (("blendmask.r", 0.2), ("blendmask.g", 0.6), ("blendmask.a", 0.8)):
+                layer = M.LayerBake(kind="complex", color=None, normal=None, blend_mask="mod.vtex", mask_alpha=role)
+                mask = tx.bake_mask(layer, source, 4)
+                np.testing.assert_allclose(mask[..., 3], expected, atol=1e-2)
+
+
+class AncientEnvironmentTests(unittest.TestCase):
+    def test_environment_layer3_wetness_facing_and_uv_scales(self):
+        from extractor.cs2render import geometry as geo
+        from extractor.cs2render.build import FLAG_LAYER_3, FLAG_WETNESS, material_table
+
+        mat = {
+            "name": "ancient_wall",
+            "extras": {
+                "vmat": {
+                    "Name": "materials/de_ancient/wall.vmat",
+                    "ShaderName": "csgo_environment_blend.vfx",
+                    "IntParams": {
+                        "F_ENABLE_LAYER_3": 1,
+                        "F_WETNESS": 1,
+                        "F_BLEND_BY_FACING_DIRECTION_3": 1,
+                    },
+                    "FloatParams": {
+                        "g_flHeightMapScale3": 2.5,
+                        "g_flBlendSoftness3": 0.02,
+                        "g_flWetnessDarkeningStrength1": 1.5,
+                        "g_fPuddleBlendSoftness": 0.2,
+                        "g_fWetEdgeSpread": 0.1,
+                        "g_flFacingDirectionMaskSpread3": 0.5,
+                        "g_vFacingDirectionMaskFalloff3": 0.1,
+                    },
+                    "VectorParams": {
+                        "g_vTexCoordScale2": [2.0, 3.0, 0.0, 0.0],
+                        "g_vFacingDirection3": [0.0, 0.0, 1.0, 0.0],
+                    },
+                    "TextureParams": {
+                        "g_tColor1": "c1.vtex",
+                        "g_tColor2": "c2.vtex",
+                        "g_tColor3": "c3.vtex",
+                    },
+                }
+            },
+        }
+        spec = M.classify(0, mat)
+        self.assertEqual(len(spec.layers), 3)
+        self.assertEqual(spec.uv2_scale, (2.0, 3.0))
+        assignment = {
+            spec.layers[0].key: ("o512", 0),
+            spec.layers[1].key: ("o512", 1),
+            spec.layers[2].key: ("o512", 2),
+        }
+        table = material_table([spec], assignment, {})
+        flags = int(table[0, 0, 3])
+        self.assertTrue(flags & FLAG_WETNESS)
+        self.assertTrue(flags & FLAG_LAYER_3)
+        np.testing.assert_allclose(table[0, 6], [2.0, 2.5, 0.5, 0.02], atol=1e-5)
+        np.testing.assert_allclose(table[0, 7], [1.5, 0.2, 0.1, 0.0], atol=1e-5)
+
+        # Facing mask: with spread=0.5, falloff=0.1 -> range [0.4, 0.601], up=1.0, horizontal~0.5, down=0.0.
+        normals = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float32)
+        mask = geo._facing_mask(normals, spec.params["facing3"])
+        self.assertAlmostEqual(float(mask[0]), 1.0, places=4)
+        self.assertAlmostEqual(float(mask[1]), 0.5, places=2)
+        self.assertAlmostEqual(float(mask[2]), 0.0, places=4)
+
+    def test_shared_accessor_with_all_zero_primitive_lightmap_falls_back_to_probes(self):
+        import json, tempfile
+        from extractor.cs2render.gltf_world import GltfWorld
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            d = Path(folder)
+            # 6 verts: verts 0..2 have valid lightmap UVs (so accessor max > 0), verts 3..5 have all-zero lightmap UVs.
+            pos = np.zeros((6, 3), dtype=np.float32)
+            nrm = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), (6, 1))
+            uv0 = np.zeros((6, 2), dtype=np.float32)
+            lm = np.array([[0.2, 0.2], [0.4, 0.2], [0.2, 0.4], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+            idx0 = np.array([0, 1, 2], dtype=np.uint16)
+            idx1 = np.array([3, 4, 5], dtype=np.uint16)
+            blob = pos.tobytes() + nrm.tobytes() + uv0.tobytes() + lm.tobytes() + idx0.tobytes() + idx1.tobytes()
+            (d / "m.bin").write_bytes(blob)
+            offs = np.cumsum([0, pos.nbytes, nrm.nbytes, uv0.nbytes, lm.nbytes, idx0.nbytes])
+            lens = [pos.nbytes, nrm.nbytes, uv0.nbytes, lm.nbytes, idx0.nbytes, idx1.nbytes]
+            doc = {
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"name": "agg", "mesh": 0}],
+                "materials": [_material("csgo_environment.vfx")],
+                "meshes": [{
+                    "name": "agg",
+                    "primitives": [
+                        {"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TEXCOORD_1": 3}, "indices": 4, "material": 0},
+                        {"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TEXCOORD_1": 3}, "indices": 5, "material": 0},
+                    ],
+                }],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 6, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5126, "count": 6, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 6, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5126, "count": 6, "type": "VEC2", "min": [0.0, 0.0], "max": [0.4, 0.4]},
+                    {"bufferView": 4, "componentType": 5123, "count": 3, "type": "SCALAR"},
+                    {"bufferView": 5, "componentType": 5123, "count": 3, "type": "SCALAR"},
+                ],
+                "bufferViews": [{"buffer": 0, "byteOffset": int(o), "byteLength": int(l)} for o, l in zip(offs, lens)],
+                "buffers": [{"uri": "m.bin", "byteLength": len(blob)}],
+            }
+            path = d / "world.gltf"
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            prims = list(GltfWorld(path).primitives())
+            self.assertIsNotNone(prims[0].lightmap_uv)
+            self.assertIsNone(prims[1].lightmap_uv)
+
+

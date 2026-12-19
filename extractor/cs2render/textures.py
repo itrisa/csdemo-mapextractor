@@ -141,6 +141,8 @@ def bake_color(layer: LayerBake, source: TextureSource, size: int) -> np.ndarray
         corrected = (vector @ adjust)[..., :3] if layer.color_correct else linear
         tinted = (vector @ color_adjust)[..., :3]
         linear = corrected + (tinted - corrected) * tint_mask
+    elif layer.color_tint != (1.0, 1.0, 1.0):
+        linear = linear * srgb_to_linear(np.array(layer.color_tint, dtype=np.float32))
 
     opacity = alpha if layer.needs_alpha else np.ones_like(alpha)
     if layer.alpha_remap != (0.0, 1.0):
@@ -195,10 +197,11 @@ def bake_mask(layer: LayerBake, source: TextureSource, size: int) -> np.ndarray:
             mask[..., 3] = source.load(layer.metal, size)[..., 1]
         elif layer.mask_alpha == "selfillum.r":
             mask[..., 3] = source.load(layer.self_illum, size)[..., 0]
-        elif layer.mask_alpha == "blendmask.r":
+        elif layer.mask_alpha in ("blendmask.r", "blendmask.g", "blendmask.a"):
             blend_mask = source.load(layer.blend_mask, size)
+            channel = {"blendmask.r": 0, "blendmask.g": 1, "blendmask.a": 3}[layer.mask_alpha]
             # Without a mask the blend switches layers at the vertex blend value 0.5.
-            mask[..., 3] = blend_mask[..., 0] if blend_mask is not None else 0.5
+            mask[..., 3] = blend_mask[..., channel] if blend_mask is not None else 0.5
     return mask
 
 

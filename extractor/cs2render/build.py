@@ -266,11 +266,15 @@ def scene_params(entities: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _layer_uvs(primitive: Primitive, spec: MaterialSpec) -> list[np.ndarray]:
-    uvs = [geo._apply_uv_scale(geo.layer_uv(primitive, spec.uv_sets[0]), spec.uv_scale_axes, primitive.node_scale)]
+    uv1 = geo._apply_uv_scale(geo.layer_uv(primitive, spec.uv_sets[0]), spec.uv_scale_axes, primitive.node_scale)
+    uv1 = geo._transform_uv(uv1, spec.uv1_scale, spec.uv1_offset, spec.uv1_center, spec.uv1_rotation)
+    uvs = [uv1]
     if len(spec.layers) > 1:
-        uvs.append(
-            geo._apply_uv_scale(geo.layer_uv(primitive, spec.uv_sets[1]), spec.uv2_scale_axes, primitive.node_scale)
-        )
+        uv2 = geo._apply_uv_scale(geo.layer_uv(primitive, spec.uv_sets[1]), spec.uv2_scale_axes, primitive.node_scale)
+        uv2 = geo._transform_uv(uv2, spec.uv2_scale, spec.uv2_offset, spec.uv2_center, spec.uv2_rotation)
+        uvs.append(uv2)
+        if len(spec.layers) > 2:
+            uvs.append(uv2)
     return uvs
 
 
@@ -335,6 +339,19 @@ def plan_classes(
         size = _pow2(density * options.texels_per_inch)
         source_cap = max(int(source_size * options.source_scale), options.min_size)
         sizes[key] = int(min(max(size, options.min_size), options.max_size, source_cap))
+
+    # Layer 3 shares uColor2/uNormal2/uMask2 with layer 2, so unify their size classes.
+    changed = True
+    while changed:
+        changed = False
+        for spec in specs:
+            if spec is None or len(spec.layers) < 3:
+                continue
+            k2, k3 = spec.layers[1].key, spec.layers[2].key
+            if sizes[k2] != sizes[k3]:
+                unified = max(sizes[k2], sizes[k3])
+                sizes[k2] = sizes[k3] = unified
+                changed = True
 
     groups: dict[tuple[bool, int], list[str]] = {}
     for key, layer in layers.items():
@@ -434,10 +451,27 @@ FLAG_TRANSMISSIVE = 256
 FLAG_MODEL_TINT_1 = 512
 FLAG_MODEL_TINT_2 = 1024
 FLAG_SIMPLE_BLEND = 2048
+FLAG_MOD_SOFTNESS = 4096
+FLAG_WETNESS = 8192
+FLAG_LAYER_3 = 16384
+FLAG_MODEL_TINT_3 = 32768
+
+
+def _env_wetness_coverage(entities: list[dict[str, Any]]) -> float:
+    """Effective wetness coverage from info_map_parameters (VRF WorldLoader + common/wetness.slang)."""
+    info = next((e for e in entities if e.get("classname") == "info_map_parameters"), None)
+    if not info:
+        return 1.0
+    coverage = max(0.0, min(1.0, float(info.get("envwetnesscoverage", 1.0))))
+    drying = max(0.0, min(1.0, float(info.get("envwetnessdryingamount", 0.0))))
+    return min(coverage, 1.0 - max(0.0, min(1.0, (drying - 0.5) * 2.0)))
 
 
 def material_table(
-    specs: list[MaterialSpec | None], assignment: dict[str, tuple[str, int]], overlays: dict[str, int]
+    specs: list[MaterialSpec | None],
+    assignment: dict[str, tuple[str, int]],
+    overlays: dict[str, int],
+    wetness_coverage: float = 1.0,
 ) -> np.ndarray:
     table = np.zeros((max(1, len(specs)), MATERIAL_TEXELS, 4), dtype=np.float32)
     for index, spec in enumerate(specs):
@@ -445,6 +479,12 @@ def material_table(
             continue
         p = spec.params
         complex_shader = spec.layers[0].kind == "complex"
+        wetness = p.get("wetness") if wetness_coverage > 0.0 and not complex_shader else None
+        has_layer3 = (
+            spec.family == BLEND
+            and len(spec.layers) > 2
+            and assignment[spec.layers[1].key][0] == assignment[spec.layers[2].key][0]
+        )
         flags = 0
         flags |= FLAG_BLEND if spec.family == BLEND else 0
         flags |= FLAG_ALPHATEST if spec.family == ALPHATEST else 0
@@ -455,20 +495,44 @@ def material_table(
         flags |= FLAG_PAINT_VERTEX_COLORS if p.get("paintVertexColors") else 0
         flags |= FLAG_GLASS if p.get("glass") else 0
         flags |= FLAG_TRANSMISSIVE if p.get("transmissive") else 0
-        model_tint_layers = p.get("modelTintLayers", [1.0, 1.0])
+        model_tint_layers = p.get("modelTintLayers", [1.0, 1.0, 1.0])
         flags |= FLAG_MODEL_TINT_1 if model_tint_layers[0] else 0
         flags |= FLAG_MODEL_TINT_2 if model_tint_layers[1] else 0
         flags |= FLAG_SIMPLE_BLEND if p.get("simpleBlend") else 0
+        flags |= FLAG_MOD_SOFTNESS if p.get("modSoftness") else 0
+        flags |= FLAG_WETNESS if wetness else 0
+        flags |= FLAG_LAYER_3 if has_layer3 else 0
+        flags |= FLAG_MODEL_TINT_3 if (has_layer3 and len(model_tint_layers) > 2 and model_tint_layers[2]) else 0
         layer2 = assignment[spec.layers[1].key][1] if len(spec.layers) > 1 else 0
         overlay = overlays.get(spec.overlay, -1) if spec.overlay else -1
+        vcm = list(p.get("vertexColorMode", [0, 0, 0]))
+        while len(vcm) < 3:
+            vcm.append(0)
         table[index, 0] = [assignment[spec.layers[0].key][1], layer2, overlay, flags]
         table[index, 1] = [*p.get("modelTint", [1.0, 1.0, 1.0]), p.get("modelTintAmount", 0.0)]
         table[index, 2] = [*p.get("vertexTint", [1.0, 1.0, 1.0]), p.get("alphaTestReference", 0.5)]
         table[index, 3] = [*p.get("heightScale", [1.0, 1.0]), *p.get("heightZero", [0.5, 0.5])]
-        table[index, 4] = [p.get("blendSoftness", 0.01), *p.get("vertexColorMode", [0, 0]), 0.0]
+        table[index, 4] = [p.get("blendSoftness", 0.01), vcm[0], vcm[1], vcm[2]]
         table[index, 5] = [*p.get("overlayContrast", [1.0, 1.0]), p.get("metalness", 0.0), p.get("opacityScale", 1.0)]
-        table[index, 6] = [*p.get("selfIllum", [0.0, 0.0, 0.0]), p.get("selfIllumAlbedo", 0.0)]
-        table[index, 7] = [*p.get("tint", [1.0, 1.0, 1.0]), 0.0]
+        if has_layer3:
+            l3 = p["layer3"]
+            table[index, 6] = [
+                assignment[spec.layers[2].key][1],
+                l3["heightScale"],
+                l3["heightZero"],
+                l3["blendSoftness"],
+            ]
+        else:
+            table[index, 6] = [*p.get("selfIllum", [0.0, 0.0, 0.0]), p.get("selfIllumAlbedo", 0.0)]
+        if wetness:
+            table[index, 7] = [
+                wetness["darkening"],
+                wetness["puddleSoftness"],
+                wetness["edgeSpread"],
+                wetness["verticalPuddles"],
+            ]
+        else:
+            table[index, 7] = [*p.get("tint", [1.0, 1.0, 1.0]), 0.0]
     return table
 
 
@@ -526,6 +590,7 @@ def build(
     )
     _log(f"{len(primitives)} primitives, {sum(s is not None for s in specs)}/{len(specs)} materials kept")
 
+    wetness_coverage = _env_wetness_coverage(entities)
     layers, classes, assignment, alpha_reference = plan_classes(primitives, specs, texture_source, options)
     _log(f"{len(layers)} texture sets in {len(classes)} classes: " + ", ".join(f"{c.id}x{len(c.keys)}" for c in classes.values()))
 
@@ -537,7 +602,7 @@ def build(
         if overlay_info is not None:
             textures["overlay"] = overlay_info
 
-        table = material_table(specs, assignment, overlay_index)
+        table = material_table(specs, assignment, overlay_index, wetness_coverage)
         (out_dir / "materials.bin").write_bytes(table.tobytes())
 
         _log(f"lightmaps at {options.lightmap_size}")
@@ -576,12 +641,15 @@ def build(
     def material_key(spec: MaterialSpec) -> tuple:
         class1 = assignment[spec.layers[0].key][0]
         class2 = assignment[spec.layers[1].key][0] if len(spec.layers) > 1 else ""
-        return (spec.family, spec.double_sided, class1, class2)
+        # Translucent chunks already get polygon offset / depth bias unconditionally; track depthBias on non-translucent
+        # overlays (e.g. F_ALPHA_TEST + F_DEPTH_BIAS window insets) so they split into their own biased chunks.
+        depth_bias = spec.depth_bias and spec.family != TRANSLUCENT
+        return (spec.family, spec.double_sided, class1, class2, depth_bias)
 
     _log("geometry")
     pieces = geo.build_pieces(
         specs, material_key, locator, probe_volumes, CELL_SIZE, world_min, detail_nodes, primitives,
-        entity_layout.node_objects,
+        entity_layout.node_objects, wetness_coverage,
     )
     del primitives
     geo.add_lod(pieces, options.lod_error, options.lod_attribute_scale)
@@ -608,7 +676,7 @@ def build(
         del voxels
     _log(f"visibility: {json.dumps(visibility_report)}")
 
-    key_fields = ["family", "doubleSided", "class1", "class2", "detail", "object"]
+    key_fields = ["family", "doubleSided", "class1", "class2", "depthBias", "detail", "object"]
     geo_dir = out_dir / "geo"
     records = geo.write_chunks(pieces, geo_dir, cell_table.index)
     del pieces
