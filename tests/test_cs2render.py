@@ -210,6 +210,15 @@ class WtexAndQuantizedUvTests(unittest.TestCase):
             self.assertEqual(report["converted"], 1)
             self.assertTrue((dst / "textures" / "a.wtex").is_file())
             self.assertEqual((dst / "textures" / "a.wtex").read_bytes()[:4], b"WTEX")
+
+    def test_missing_gltf_normals_fallback_computes_unit_normals(self):
+        from csdemo_mapextractor.cs2render.gltf_world import _compute_vertex_normals
+
+        positions = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [5.0, 5.0, 5.0]], dtype=np.float64)
+        indices = np.array([0, 1, 2], dtype=np.uint32)
+        normals = _compute_vertex_normals(positions, indices)
+        np.testing.assert_allclose(normals[:3], [[0.0, 1.0, 0.0]] * 3, atol=1e-6)
+        np.testing.assert_allclose(normals[3], [0.0, 1.0, 0.0], atol=1e-6)
         self.assertFalse(_uses_secondary_uv(_material("csgo_environment.vfx", {"g_nUVSet1": 1})))
 
     def test_shared_overlay_defaults_to_uv2(self):

@@ -143,7 +143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     render_parser.add_argument(
         "--texconv", type=Path, help="DirectXTex texconv for BC6H; without it a slower portable encoder is used"
     )
-    render_parser.add_argument("--texels-per-inch", type=float, default=2.0)
+    render_parser.add_argument("--texels-per-inch", type=float, default=7.0)
     render_parser.add_argument("--workers", type=int, default=8)
     render_parser.add_argument(
         "--lod-error", type=float, default=4.0, help="absolute simplification error of each chunk's far LOD, in inches"

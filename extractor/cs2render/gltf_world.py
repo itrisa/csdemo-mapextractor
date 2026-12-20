@@ -66,6 +66,23 @@ _LIGHTMAP_UV_EPSILON = 1e-3
 _CHART_MATCH_MIN = 0.5
 
 
+def _compute_vertex_normals(positions: np.ndarray, indices: np.ndarray) -> np.ndarray:
+    """Fallback area-weighted vertex normals for glTF primitives exported without a NORMAL attribute."""
+    normals = np.zeros_like(positions, dtype=np.float64)
+    tris = indices.reshape(-1, 3)
+    if len(tris):
+        p0 = positions[tris[:, 0]]
+        face = np.cross(positions[tris[:, 1]] - p0, positions[tris[:, 2]] - p0)
+        for corner in range(3):
+            np.add.at(normals, tris[:, corner], face)
+    lengths = np.linalg.norm(normals, axis=1, keepdims=True)
+    degenerate = (lengths[:, 0] <= 1e-12)
+    if np.any(degenerate):
+        normals[degenerate] = (0.0, 1.0, 0.0)
+        lengths = np.linalg.norm(normals, axis=1, keepdims=True)
+    return normals / np.maximum(lengths, 1e-12)
+
+
 @dataclass(slots=True)
 class Primitive:
     node: int
@@ -248,7 +265,12 @@ class GltfWorld:
             return self.accessor(attributes[name])[used] if name in attributes else None
 
         local_positions = take("POSITION").astype(np.float64)
-        local_normals = take("NORMAL").astype(np.float64)
+        normals_raw = take("NORMAL")
+        local_normals = (
+            normals_raw.astype(np.float64)
+            if normals_raw is not None
+            else _compute_vertex_normals(local_positions, remapped)
+        )
         if is_overlay_material(self.materials[primitive["material"]]):
             local_positions = local_positions - local_normals * _OVERLAY_NORMAL_OFFSET
         positions = local_positions @ linear.T + translation
