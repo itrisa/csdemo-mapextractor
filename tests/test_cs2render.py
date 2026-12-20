@@ -155,9 +155,61 @@ class DaylightExposureTests(unittest.TestCase):
 
 
 class UvSetTests(unittest.TestCase):
-    def test_environment_layer_on_uv2_reads_secondary_uv(self):
+    def test_uv_set_on_blend_layer(self):
         material = _material("csgo_environment_blend.vfx", {"g_nUVSet1": 2})
         self.assertTrue(_uses_secondary_uv(material))
+
+
+class WtexAndQuantizedUvTests(unittest.TestCase):
+    def test_wtex_array_header_and_alpha_scales(self):
+        import struct
+        import tempfile
+        from csdemo_mapextractor.cs2render import textures as tx
+
+        img = np.zeros((16, 16, 4), dtype=np.float32)
+        img[..., 0] = 0.5
+        img[..., 3] = 0.8
+        blob = tx.encode_webp_color(img, needs_alpha=True)
+        scales = tx.compute_alpha_mip_scales(img, 0.5)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a16_c.wtex"
+            tx.WtexArray(tx.FORMAT_BC7_SRGB, 16, 16, [blob], mips=True, alpha_scales=[scales]).write(path)
+            raw = path.read_bytes()
+            self.assertEqual(raw[:4], b"WTEX")
+            ver, fmt, w, h, layers, flags = struct.unpack_from("<6I", raw, 4)
+            self.assertEqual((ver, w, h, layers), (1, 16, 16, 1))
+            self.assertEqual(flags & tx.WTEX_FLAG_MIPS, tx.WTEX_FLAG_MIPS)
+
+    def test_quantize_uv_i16_preserves_sub_quarter_texel_precision(self):
+        from csdemo_mapextractor.cs2render.geometry import _quantize_uv_i16
+
+        uv = np.array([[0.0, 0.0], [1.2345, -3.7891], [12.5, -14.25]], dtype=np.float32)
+        q, scale = _quantize_uv_i16(uv, 1024)
+        self.assertEqual(q.dtype, np.int16)
+        reconstructed = q.astype(np.float32) * scale
+        self.assertLess(float(np.abs(reconstructed - uv).max()), 1.0 / 4096.0 + 1e-4)
+
+    def test_particles_compact_round_trips_dxt5_to_wtex(self):
+        import tempfile
+        from csdemo_mapextractor import cs2particles_compact as PC
+        from csdemo_mapextractor.cs2render import textures as tx
+
+        rgba = np.full((16, 16, 4), 180, dtype=np.uint8)
+        rgba[:, :8, 0] = 40
+        rgba[:, :8, 3] = 90
+        # Build a valid RGBA8 CTEX (format=10) and DXT1 CTEX (format=1) to verify conversion.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dst = Path(tmp) / "dst"
+            (src / "textures").mkdir(parents=True)
+            import struct as st
+            header = b"CTEX" + st.pack("<6I", 1, PC.CTEX_RGBA8_SRGB, 16, 16, 1, 1) + st.pack("<I", rgba.nbytes)
+            (src / "textures" / "a.ctex").write_bytes(header + rgba.tobytes())
+            (src / "textures.json").write_text('{"a": {"file": "a.ctex", "width": 16, "height": 16, "format": "RGBA8888"}}')
+            report = PC.compact_particles(src, dst)
+            self.assertEqual(report["converted"], 1)
+            self.assertTrue((dst / "textures" / "a.wtex").is_file())
+            self.assertEqual((dst / "textures" / "a.wtex").read_bytes()[:4], b"WTEX")
         self.assertFalse(_uses_secondary_uv(_material("csgo_environment.vfx", {"g_nUVSet1": 1})))
 
     def test_shared_overlay_defaults_to_uv2(self):

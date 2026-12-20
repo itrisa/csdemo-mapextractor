@@ -96,6 +96,8 @@ class ChunkRecord:
     box_min: list[float]
     box_max: list[float]
     streams: dict[str, list[Any]] = field(default_factory=dict)  # name -> [offset, length, stride, filter]
+    uv_scale: list[float] | None = None
+    ovl_scale: float | None = None
     index: list[int] = field(default_factory=list)  # [offset, length]
     parts: list[int] = field(default_factory=list)  # [offset, count]
     lod: dict[str, Any] | None = None  # {"index": [offset, length], "indexCount": n, "parts": [offset, count]}
@@ -217,7 +219,8 @@ def _pieces_for(
 
     lightmapped = primitive.lightmap_uv is not None
     if lightmapped:
-        lm = np.clip(np.round(primitive.lightmap_uv * 65535), 0, 65535).astype(np.uint16)
+        # 2048x2048 lightmap = 11 bits/texel; 13 bits (multiple of 8 in u16) keeps 1/4-texel precision while cutting LSB entropy.
+        lm = np.clip(np.round(primitive.lightmap_uv * 8191.0) * 8.0, 0, 65535).astype(np.uint16)
     else:
         irradiance, visibility = probe_volumes.sample(primitive.positions, primitive.normals.astype(np.float64))
         lm = encode_rgbm(irradiance)
@@ -329,6 +332,20 @@ def _simplified_indices(piece: Piece, error: float, attribute_scale: float, lock
     return indices
 
 
+def simplify_base(pieces: list[Piece], error: float, attribute_scale: float) -> None:
+    """Gentle border-locked simplification on non-structural detail/prop pieces, re-compacting unused vertices."""
+    if error <= 0:
+        return
+    for piece in pieces:
+        simplified = _simplified_indices(piece, error, attribute_scale, lock_border=True)
+        if simplified is None:
+            continue
+        used, local = np.unique(simplified, return_inverse=True)
+        piece.positions = piece.positions[used]
+        piece.streams = {name: data[used] for name, data in piece.streams.items()}
+        piece.indices = local.astype(np.uint32)
+
+
 def add_lod(pieces: list[Piece], error: float, attribute_scale: float) -> None:
     """Sets each piece's far LOD: a coarser index list over its own vertices, with unlocked borders."""
     for piece in pieces:
@@ -359,6 +376,8 @@ class EncodedChunk:
     box_min: np.ndarray
     box_max: np.ndarray
     parts: np.ndarray
+    uv_scale: list[float] | None = None
+    ovl_scale: float | None = None
     lod_indices: bytes | None = None
     lod_index_count: int = 0
     lod_parts: np.ndarray | None = None
@@ -394,7 +413,16 @@ def _parts_table(indices: np.ndarray, starts: np.ndarray, ends: np.ndarray, cell
     return parts
 
 
-def _encode_chunk(pieces: list[Piece], cell_index: CellIndex | None) -> EncodedChunk:
+def _quantize_uv_i16(values: np.ndarray, texels: int) -> tuple[np.ndarray, float]:
+    """Quantizes float UV pairs to int16 with at least 1/(texels*4) precision, scaling up only for extreme tiling."""
+    min_step = 1.0 / max(texels * UV_TEXEL_FRACTION, 1024)
+    peak = float(np.abs(values).max()) if values.size else 0.0
+    scale = max(min_step, (peak * 1.0001) / 32767.0)
+    q = np.clip(np.round(values / scale), -32767, 32767).astype(np.int16)
+    return q, float(scale)
+
+
+def _encode_chunk(pieces: list[Piece], cell_index: CellIndex | None, quantize_uv: bool = True) -> EncodedChunk:
     positions = np.concatenate([p.positions for p in pieces])
     materials = np.concatenate([np.full(len(p.positions), p.material, dtype=np.uint16) for p in pieces])
     offsets = np.cumsum([0] + [len(p.positions) for p in pieces[:-1]])
@@ -414,10 +442,30 @@ def _encode_chunk(pieces: list[Piece], cell_index: CellIndex | None) -> EncodedC
     quantized = np.clip(np.round((positions - box_min) / extent * 65535), 0, 65535).astype(np.uint16)
     streams["pos"] = np.concatenate([quantized, materials[:, None]], axis=1)
     key = pieces[0].key
-    texels = {"uv": max(_class_texels(key[2]), _class_texels(key[3])), "ovl": OVERLAY_TEXELS}
-    for name in FILTERED_STREAMS:
-        if name in streams:
-            streams[name] = meshopt_native.encode_filter_exp(streams[name], _exp_bits(streams[name], texels[name]))
+    t1 = _class_texels(key[2])
+    t2 = _class_texels(key[3]) or t1
+    uv_scale: list[float] | None = None
+    ovl_scale: float | None = None
+    if quantize_uv:
+        uv_raw = streams["uv"]
+        if uv_raw.shape[1] == 4:
+            q1, s1 = _quantize_uv_i16(uv_raw[:, :2], t1)
+            q2, s2 = _quantize_uv_i16(uv_raw[:, 2:4], t2)
+            streams["uv"] = np.concatenate([q1, q2], axis=1)
+            uv_scale = [s1, s2]
+        else:
+            q1, s1 = _quantize_uv_i16(uv_raw[:, :2], t1)
+            streams["uv"] = q1
+            uv_scale = [s1, s1]
+        if "ovl" in streams:
+            qo, so = _quantize_uv_i16(streams["ovl"], OVERLAY_TEXELS)
+            streams["ovl"] = qo
+            ovl_scale = so
+    else:
+        texels = {"uv": max(t1, t2), "ovl": OVERLAY_TEXELS}
+        for name in FILTERED_STREAMS:
+            if name in streams:
+                streams[name] = meshopt_native.encode_filter_exp(streams[name], _exp_bits(streams[name], texels[name]))
 
     optimized, starts, ends, cells = _cell_ordered(indices, positions, cell_index, vertex_count)
     remap = np.zeros(vertex_count, dtype=np.uint32)
@@ -445,6 +493,8 @@ def _encode_chunk(pieces: list[Piece], cell_index: CellIndex | None) -> EncodedC
         box_min=box_min,
         box_max=box_max,
         parts=_parts_table(indices, starts, ends, cells, reordered_pos),
+        uv_scale=uv_scale,
+        ovl_scale=ovl_scale,
     )
     if lod is not None:
         # The LOD only references vertices the full index list uses, so the same fetch remap applies.
@@ -480,7 +530,13 @@ def triangle_batches(pieces: list[Piece], batch: int):
         yield merged[:, 0], merged[:, 1], merged[:, 2]
 
 
-def write_chunks(pieces: list[Piece], out_dir: Path, cell_index: CellIndex | None = None, prefix: str = "") -> list[ChunkRecord]:
+def write_chunks(
+    pieces: list[Piece],
+    out_dir: Path,
+    cell_index: CellIndex | None = None,
+    prefix: str = "",
+    quantize_uv: bool = True,
+) -> list[ChunkRecord]:
     """Groups pieces by (cell, key), packs them into <= 65535-vertex chunks, writes one file per cell."""
     buckets: dict[tuple, list[Piece]] = defaultdict(list)
     for piece in pieces:
@@ -507,7 +563,7 @@ def write_chunks(pieces: list[Piece], out_dir: Path, cell_index: CellIndex | Non
         offset = 0
         with (out_dir / name).open("wb") as handle:
             for key, chunk_pieces in chunks:
-                chunk = _encode_chunk(chunk_pieces, cell_index)
+                chunk = _encode_chunk(chunk_pieces, cell_index, quantize_uv=quantize_uv)
                 record = ChunkRecord(
                     key=key,
                     cell=cell,
@@ -516,6 +572,8 @@ def write_chunks(pieces: list[Piece], out_dir: Path, cell_index: CellIndex | Non
                     index_count=chunk.index_count,
                     box_min=[round(float(x), 3) for x in chunk.box_min],
                     box_max=[round(float(x), 3) for x in chunk.box_max],
+                    uv_scale=chunk.uv_scale,
+                    ovl_scale=chunk.ovl_scale,
                 )
 
                 def write(data: bytes, align: int = 1) -> int:
@@ -526,7 +584,7 @@ def write_chunks(pieces: list[Piece], out_dir: Path, cell_index: CellIndex | Non
                     return offset - len(data)
 
                 for stream_name, data in chunk.streams.items():
-                    stream_filter = "EXPONENTIAL" if stream_name in FILTERED_STREAMS else "NONE"
+                    stream_filter = "NONE" if quantize_uv else ("EXPONENTIAL" if stream_name in FILTERED_STREAMS else "NONE")
                     record.streams[stream_name] = [write(data), len(data), chunk.strides[stream_name], stream_filter]
                 record.index = [write(chunk.indices), len(chunk.indices)]
                 record.parts = [write(chunk.parts.tobytes(), 4), len(chunk.parts)]
@@ -551,6 +609,8 @@ def records_json(records: list[ChunkRecord], key_fields: list[str]) -> list[dict
             "boxMin": record.box_min,
             "boxMax": record.box_max,
             "streams": record.streams,
+            **({"uvScale": record.uv_scale} if record.uv_scale is not None else {}),
+            **({"ovlScale": record.ovl_scale} if record.ovl_scale is not None else {}),
             "index": record.index,
             "parts": record.parts,
             **({"lod": record.lod} if record.lod else {}),

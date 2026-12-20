@@ -10,6 +10,7 @@ class FakeBucket:
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
         self.headers: dict[str, tuple[str, str]] = {}
+        self.encodings: dict[str, str | None] = {}
         self.puts: list[str] = []
         self.deletes: list[str] = []
 
@@ -19,9 +20,18 @@ class FakeBucket:
     def get_json(self, key: str):
         return json.loads(self.objects[key]) if key in self.objects else None
 
-    def put(self, key: str, path: Path, content_type: str, cache_control: str, sha256: str) -> None:
+    def put(
+        self,
+        key: str,
+        path: Path,
+        content_type: str,
+        cache_control: str,
+        sha256: str,
+        content_encoding: str | None = None,
+    ) -> None:
         self.objects[key] = path.read_bytes()
         self.headers[key] = (content_type, cache_control)
+        self.encodings[key] = content_encoding
         self.puts.append(key)
 
     def delete(self, key: str) -> None:
@@ -117,6 +127,25 @@ class Cs2PublishTests(unittest.TestCase):
         after = self.bucket.get_json(P.INDEX_KEY)
         self.assertEqual(sorted(report["carried_over"]), ["effects", "sounds", "weapons"])
         self.assertEqual((after["weapons"], after["sounds"]), (before["weapons"], before["sounds"]))
+
+    def test_publishes_wtex_and_sets_gzip_content_encoding_on_gzipped_binaries(self):
+        import gzip
+
+        out = self.root / "wtex"
+        _write(
+            out / "cs2maps" / "de_dust2",
+            {
+                "map.json": b"{}",
+                "geo/geo_0_0.bin": gzip.compress(b"geo", mtime=0),
+                "tex/o512_c.wtex": b"WTEXpayload",
+            },
+        )
+        maps, _, _ = P.collect(out / "cs2maps", None, None)
+        P.publish(self.bucket, maps, None, None, steam_build_id="1", bake_key="k3", expected_maps=["de_dust2"])
+        base = "cs2/" + self.bucket.get_json(P.INDEX_KEY)["maps"]["de_dust2"]["path"]
+        self.assertEqual(self.bucket.encodings[base + "geo/geo_0_0.bin"], "gzip")
+        self.assertIsNone(self.bucket.encodings[base + "tex/o512_c.wtex"])
+        self.assertEqual(self.bucket.headers[base + "tex/o512_c.wtex"][0], "application/octet-stream")
 
     def test_refuses_to_publish_without_maps(self):
         with self.assertRaises(RuntimeError):

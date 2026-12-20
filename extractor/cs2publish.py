@@ -38,6 +38,7 @@ CONTENT_TYPES = {
     ".glb": "model/gltf-binary",
     ".json": "application/json",
     ".rg8": "application/octet-stream",
+    ".wtex": "application/octet-stream",
 }
 # Packages a CI bake does not produce: kept when still published, without marking the bake partial.
 OPTIONAL_KINDS = ("particles",)
@@ -101,7 +102,15 @@ def collect(
 class Bucket(Protocol):
     def list(self, prefix: str) -> dict[str, int]: ...
     def get_json(self, key: str) -> dict[str, Any] | None: ...
-    def put(self, key: str, path: Path, content_type: str, cache_control: str, sha256: str) -> None: ...
+    def put(
+        self,
+        key: str,
+        path: Path,
+        content_type: str,
+        cache_control: str,
+        sha256: str,
+        content_encoding: str | None = None,
+    ) -> None: ...
     def delete(self, key: str) -> None: ...
 
 
@@ -137,15 +146,26 @@ class AwsBucket:
             raise ValueError(f"expected a JSON object at {key}")
         return value
 
-    def put(self, key: str, path: Path, content_type: str, cache_control: str, sha256: str) -> None:
-        self._run(
+    def put(
+        self,
+        key: str,
+        path: Path,
+        content_type: str,
+        cache_control: str,
+        sha256: str,
+        content_encoding: str | None = None,
+    ) -> None:
+        args = [
             "put-object",
             "--key", key,
             "--body", str(path),
             "--content-type", content_type,
             "--cache-control", cache_control,
             "--metadata", f"sha256={sha256}",
-        )
+        ]
+        if content_encoding:
+            args.extend(["--content-encoding", content_encoding])
+        self._run(*args)
         remote = json.loads(self._run("head-object", "--key", key))
         if remote.get("ContentLength") != path.stat().st_size:
             raise RuntimeError(f"uploaded object has an unexpected size: {key}")
@@ -161,6 +181,15 @@ class AwsBucket:
 def current_key(bucket: Bucket) -> str:
     index = bucket.get_json(INDEX_KEY)
     return str(index.get("bake") or "") if index else ""
+
+
+def _detect_content_encoding(path: Path) -> str | None:
+    """Returns 'gzip' for pre-gzipped package binaries so browsers inflate natively without JS DecompressionStream."""
+    if path.suffix.lower() in (".glb", ".wtex"):
+        return None
+    with path.open("rb") as handle:
+        head = handle.read(3)
+    return "gzip" if len(head) >= 3 and head[0] == 0x1F and head[1] == 0x8B and head[2] == 0x08 else None
 
 
 def publish(
@@ -231,7 +260,11 @@ def publish(
 
     def upload(item: tuple[str, Path, str]) -> None:
         key, path, digest = item
-        bucket.put(key, path, CONTENT_TYPES[path.suffix.lower()], IMMUTABLE_CACHE, digest)
+        encoding = _detect_content_encoding(path)
+        if encoding:
+            bucket.put(key, path, CONTENT_TYPES[path.suffix.lower()], IMMUTABLE_CACHE, digest, content_encoding=encoding)
+        else:
+            bucket.put(key, path, CONTENT_TYPES[path.suffix.lower()], IMMUTABLE_CACHE, digest)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         list(pool.map(upload, uploads))

@@ -57,6 +57,15 @@ class Cs2EffectsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             E.pack_rg_volume([Image.new("RGB", (2, 2)), Image.new("RGB", (2, 3))])
 
+    def test_smkn_delta_round_trips_bit_identically(self):
+        edge = 4
+        raw = bytes((i * 37 + 13) & 0xFF for i in range(edge**3 * 2))
+        encoded = E.encode_rg_volume_delta(raw, edge)
+        self.assertEqual(encoded[:4], b"SMKN")
+        decoded, decoded_edge = E.decode_rg_volume_delta(encoded)
+        self.assertEqual(decoded_edge, edge)
+        self.assertEqual(decoded, raw)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ Each texture set produces three streams:
 
 from __future__ import annotations
 
+import io
 import struct
 from dataclasses import dataclass
 from functools import lru_cache
@@ -313,6 +314,174 @@ class ArrayTexture:
 
 def write_single(path: Path, fmt: str, width: int, height: int, levels: list[bytes]) -> int:
     return ArrayTexture(fmt, width, height, [levels]).write(path)
+
+
+# --- WTEX (WebP-packed textures decoded natively & GPU-compressed to BC7/BC5/BC4 on desktop clients) ---
+
+WTEX_FLAG_MIPS = 1
+WTEX_FLAG_NORMAL_LA = 2
+WTEX_FLAG_ALPHA_SCALES = 4
+WTEX_FLAG_AVIF = 8
+
+
+def _alpha_coverage_scale(alpha: np.ndarray, target: float, reference: float) -> float:
+    lo, hi = 0.0, 4.0
+    for _ in range(12):
+        mid = (lo + hi) / 2
+        if _coverage(np.clip(alpha * mid, 0, 1), reference) < target:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def compute_alpha_mip_scales(image: np.ndarray, alpha_reference: float | None) -> list[float]:
+    """Per-mip alpha multiplier preserving alpha-test coverage across the mip chain down to 4x4."""
+    h = image.shape[0]
+    scales = [1.0]
+    if alpha_reference is None:
+        while h > 4:
+            h //= 2
+            scales.append(1.0)
+        return scales
+    target = _coverage(image[..., 3], alpha_reference)
+    current = image[..., 3:4]
+    while current.shape[0] > 4:
+        down = _downsample(current)
+        scale = _alpha_coverage_scale(down[..., 0], target, alpha_reference)
+        scales.append(float(scale))
+        current = np.clip(down * scale, 0.0, 1.0)
+    return scales
+
+
+def _webp_bytes(image: Image.Image, **kwargs) -> bytes:
+    buf = io.BytesIO()
+    image.save(buf, format="WEBP", **kwargs)
+    return buf.getvalue()
+
+
+def _avif_bytes(image: Image.Image, *, quality: int = 58, speed: int = 6) -> bytes:
+    buf = io.BytesIO()
+    image.save(buf, format="AVIF", quality=quality, speed=speed)
+    return buf.getvalue()
+
+
+def encode_avif_color(image: np.ndarray, needs_alpha: bool, quality: int = 58) -> bytes:
+    """Encodes linear (h, w, 4) albedo+opacity as sRGB AVIF (~2.3x smaller than WebP at BC7 perceptual ceiling)."""
+    srgb = np.clip(np.round(linear_to_srgb(image[..., :3]) * 255.0), 0, 255).astype(np.uint8)
+    if needs_alpha:
+        alpha = np.clip(np.round(image[..., 3:4] * 255.0), 0, 255).astype(np.uint8)
+        rgba = np.ascontiguousarray(np.concatenate([srgb, alpha], axis=-1))
+        return _avif_bytes(Image.fromarray(rgba, "RGBA"), quality=quality)
+    return _avif_bytes(Image.fromarray(np.ascontiguousarray(srgb), "RGB"), quality=quality)
+
+
+def encode_avif_normal_rg(image: np.ndarray, quality: int = 62) -> bytes:
+    """Encodes unit normal XY in RG (B=128) as AVIF."""
+    xy = np.clip(np.round((image[..., :2] * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    b = np.full(xy.shape[:2] + (1,), 128, dtype=np.uint8)
+    rgb = np.ascontiguousarray(np.concatenate([xy, b], axis=-1))
+    return _avif_bytes(Image.fromarray(rgb, "RGB"), quality=quality)
+
+
+def encode_avif_mask(image: np.ndarray, quality: int = 64) -> bytes:
+    """Encodes linear RGBA8 mask (roughness/AO/tintMask/extra) as AVIF."""
+    rgba = np.clip(np.round(image * 255.0), 0, 255).astype(np.uint8)
+    return _avif_bytes(Image.fromarray(np.ascontiguousarray(rgba), "RGBA"), quality=quality)
+
+
+def encode_webp_color(image: np.ndarray, needs_alpha: bool, quality: int = 86, alpha_quality: int = 95) -> bytes:
+    """Encodes linear (h, w, 4) albedo+opacity as sRGB WebP."""
+    srgb = np.clip(np.round(linear_to_srgb(image[..., :3]) * 255.0), 0, 255).astype(np.uint8)
+    if needs_alpha:
+        alpha = np.clip(np.round(image[..., 3:4] * 255.0), 0, 255).astype(np.uint8)
+        rgba = np.ascontiguousarray(np.concatenate([srgb, alpha], axis=-1))
+        return _webp_bytes(Image.fromarray(rgba, "RGBA"), quality=quality, alpha_quality=alpha_quality, method=4)
+    return _webp_bytes(Image.fromarray(np.ascontiguousarray(srgb), "RGB"), quality=quality, method=4)
+
+
+def encode_webp_normal_la(image: np.ndarray, quality: int = 88) -> bytes:
+    """Packs unit normal XY into RGB luma (nx) + Alpha (ny) so WebP 4:2:0 never subsamples either axis."""
+    xy = np.clip(np.round((image[..., :2] * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    nx = xy[..., 0]
+    ny = xy[..., 1]
+    rgba = np.ascontiguousarray(np.stack([nx, nx, nx, ny], axis=-1))
+    return _webp_bytes(Image.fromarray(rgba, "RGBA"), quality=quality, alpha_quality=quality, method=4)
+
+
+def encode_webp_normal_rg(image: np.ndarray, quality: int = 86) -> bytes:
+    """Encodes unit normal XY in RG (B=128) as WebP (~50 dB PSNR, well above BC5 ceiling)."""
+    xy = np.clip(np.round((image[..., :2] * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    b = np.full(xy.shape[:2] + (1,), 128, dtype=np.uint8)
+    rgb = np.ascontiguousarray(np.concatenate([xy, b], axis=-1))
+    return _webp_bytes(Image.fromarray(rgb, "RGB"), quality=quality, method=4)
+
+
+def encode_webp_mask(image: np.ndarray, lossless: bool = False, quality: int = 88) -> bytes:
+    """Encodes linear RGBA8 mask (roughness/AO/tintMask/extra) as WebP."""
+    rgba = np.clip(np.round(image * 255.0), 0, 255).astype(np.uint8)
+    im = Image.fromarray(np.ascontiguousarray(rgba), "RGBA")
+    if lossless:
+        return _webp_bytes(im, lossless=True, method=2)
+    return _webp_bytes(im, quality=quality, alpha_quality=quality, method=4)
+
+
+def encode_webp_linear(image: np.ndarray, channels: int = 4, quality: int = 92) -> bytes:
+    """Encodes a linear [0, 1] image (lightmaps, overlays) as WebP."""
+    data = np.clip(np.round(image * 255.0), 0, 255).astype(np.uint8)
+    if channels == 1:
+        g = data[..., 0] if data.ndim == 3 else data
+        rgb = np.ascontiguousarray(np.stack([g, g, g], axis=-1))
+        return _webp_bytes(Image.fromarray(rgb, "RGB"), quality=quality, method=4)
+    if channels == 3:
+        return _webp_bytes(Image.fromarray(np.ascontiguousarray(data[..., :3]), "RGB"), quality=quality, method=4)
+    return _webp_bytes(Image.fromarray(np.ascontiguousarray(data[..., :4]), "RGBA"), quality=quality, alpha_quality=quality, method=4)
+
+
+@dataclass
+class WtexArray:
+    fmt: str
+    width: int
+    height: int
+    blobs: list[bytes]
+    mips: bool = True
+    normal_la: bool = False
+    avif: bool = False
+    alpha_scales: list[list[float]] | None = None
+
+    def write(self, path: Path) -> int:
+        flags = (
+            (WTEX_FLAG_MIPS if self.mips else 0)
+            | (WTEX_FLAG_NORMAL_LA if self.normal_la else 0)
+            | (WTEX_FLAG_AVIF if self.avif else 0)
+        )
+        has_scales = self.alpha_scales is not None and any(
+            any(abs(s - 1.0) > 1e-3 for s in layer_scales) for layer_scales in self.alpha_scales
+        )
+        if has_scales:
+            flags |= WTEX_FLAG_ALPHA_SCALES
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as handle:
+            handle.write(b"WTEX")
+            handle.write(struct.pack("<6I", 1, _FORMAT_CODES[self.fmt], self.width, self.height, len(self.blobs), flags))
+            for blob in self.blobs:
+                handle.write(struct.pack("<I", len(blob)))
+            if has_scales:
+                assert self.alpha_scales is not None
+                mip_count = len(self.alpha_scales[0])
+                handle.write(struct.pack("<I", mip_count))
+                for layer_scales in self.alpha_scales:
+                    for scale in layer_scales:
+                        handle.write(struct.pack("<H", max(0, min(65535, int(round(scale * 1024.0))))))
+            for blob in self.blobs:
+                handle.write(blob)
+        return path.stat().st_size
+
+
+def write_wtex_single(
+    path: Path, fmt: str, width: int, height: int, blob: bytes, *, mips: bool = False, normal_la: bool = False
+) -> int:
+    return WtexArray(fmt, width, height, [blob], mips=mips, normal_la=normal_la).write(path)
 
 
 def block_bytes(fmt: str, width: int, height: int) -> int:

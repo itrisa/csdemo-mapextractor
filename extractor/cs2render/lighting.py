@@ -103,9 +103,16 @@ class LightmapResult:
     bytes: int
 
 
-def pack_lightmaps(lightmap_dir: Path, out_dir: Path, size: int, shadow_size: int, texconv: Path | None) -> LightmapResult:
+def pack_lightmaps(
+    lightmap_dir: Path, out_dir: Path, size: int, shadow_size: int, texconv: Path | None, *, use_wtex: bool = False
+) -> LightmapResult:
     total = 0
-    files = {"irradiance": "lm_irradiance.ctex", "directional": "lm_directional.ctex", "shadows": "lm_shadows.ctex"}
+    # Irradiance stays HDR BC6H (.ctex); hard 1-bit-like 4096^2 shadows compress better as BC4+gzip than WebP.
+    files = {
+        "irradiance": "lm_irradiance.ctex",
+        "directional": "lm_directional.wtex" if use_wtex else "lm_directional.ctex",
+        "shadows": "lm_shadows.ctex",
+    }
     out_dir.mkdir(parents=True, exist_ok=True)
 
     irradiance = read_exr(lightmap_dir / "irradiance.exr")
@@ -122,7 +129,11 @@ def pack_lightmaps(lightmap_dir: Path, out_dir: Path, size: int, shadow_size: in
         directional = np.asarray(image.convert("RGBA"), dtype=np.float32) / 255.0
     directional = _masked_downsample(directional, max(1, directional.shape[0] // size), None)
     fmt = tx.FORMATS["directional"]
-    total += tx.write_single(out_dir / files["directional"], fmt, size, size, [tx.encode_level(directional, fmt)])
+    if use_wtex:
+        blob = tx.encode_webp_linear(directional, channels=4, quality=90)
+        total += tx.write_wtex_single(out_dir / files["directional"], fmt, size, size, blob, mips=False)
+    else:
+        total += tx.write_single(out_dir / files["directional"], fmt, size, size, [tx.encode_level(directional, fmt)])
 
     with Image.open(lightmap_dir / "direct_light_shadows.png") as image:
         shadows = np.asarray(image.convert("RGBA"), dtype=np.float32) / 255.0

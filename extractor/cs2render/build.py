@@ -55,18 +55,21 @@ TEXTURE_DIR = "tex"
 
 @dataclass
 class BuildOptions:
-    texels_per_inch: float = 2.0
+    texels_per_inch: float = 7.0  # crisp close-up props/walls (crates/pallets/tarps reach 1024px)
     min_size: int = 64
     max_size: int = 1024
-    source_scale: float = 0.5  # cap each texture at this fraction of its source resolution
-    detail_scale: float = 0.5  # normal / mask resolution relative to colour
+    source_scale: float = 1.0  # full source resolution up to max_size
+    detail_scale: float = 0.5  # normal / mask at half colour resolution (up to 512px)
     lightmap_size: int = 2048
     probe_size: int = 128
     probe_levels: int = 6
     workers: int = 8
     lod_error: float = 4.0  # absolute simplification error of each chunk's far LOD, in inches
     lod_attribute_scale: float = 0.25  # weight of UV / lightmap / paint changes in the far LOD's error metric
-    compress: bool = True  # gzip every package file except map.json
+    base_error: float = 0.25  # border-locked simplification on non-structural props/detail, in inches (0 = disabled)
+    texture_format: str = "wtex"  # "wtex" (v6 WebP -> desktop GPU BC7/BC5/BC4) or "ctex" (legacy v5)
+    quantize_uv: bool = True  # store uv / ovl streams as scaled int16 (v6)
+    compress: bool = True  # gzip every package file except map.json, .glb, and .wtex
     geometry_only: bool = False  # reuse an existing package and rebuild only the geometry
     light_grid_only: bool = False  # reuse an existing package and rebuild only the dynamic-object light grid
     sky_only: bool = False  # reuse an existing package and rebuild only the sky panorama
@@ -388,6 +391,24 @@ def _bake_set(
     )
 
 
+def _bake_set_wtex(
+    job: tuple[LayerBake, str, int, int, float | None],
+) -> tuple[str, tuple[bytes, bytes, bytes, list[float]]]:
+    """Bakes and AVIF-encodes one texture set's mip0 streams + coverage alpha mip scales."""
+    layer, directory, size, detail_size, alpha_reference = job
+    source = tx.TextureSource(Path(directory))
+    color_img = tx.bake_color(layer, source, size)
+    normal_img = tx.bake_normal(layer, source, detail_size)
+    mask_img = tx.bake_mask(layer, source, detail_size)
+    scales = tx.compute_alpha_mip_scales(color_img, alpha_reference if layer.needs_alpha else None)
+    return layer.key, (
+        tx.encode_avif_color(color_img, layer.needs_alpha),
+        tx.encode_avif_normal_rg(normal_img),
+        tx.encode_avif_mask(mask_img),
+        scales,
+    )
+
+
 def bake_textures(
     layers: dict[str, LayerBake],
     classes: dict[str, TextureClass],
@@ -397,6 +418,7 @@ def bake_textures(
     options: BuildOptions,
 ) -> dict[str, dict[str, Any]]:
     """Bakes and writes every class's colour, normal and mask arrays; returns the manifest's class table."""
+    use_wtex = options.texture_format == "wtex"
     class_files: dict[str, dict[str, Any]] = {}
     with ProcessPoolExecutor(max_workers=options.workers) as pool:
         for class_id, texture_class in classes.items():
@@ -406,29 +428,71 @@ def bake_textures(
             jobs = [
                 (layers[key], str(texture_dir), size, detail, alpha_reference.get(key)) for key in texture_class.keys
             ]
-            results = dict(pool.map(_bake_set, jobs, chunksize=2))
-            ordered = [results[key] for key in texture_class.keys]
-            color_format = tx.FORMATS["color_alpha"] if texture_class.alpha else tx.FORMATS["color"]
-            files = {}
-            for stream, fmt, base, index in (
-                ("color", color_format, size, 0),
-                ("normal", tx.FORMATS["normal"], detail, 1),
-                ("mask", tx.FORMATS["mask"], detail, 2),
-            ):
-                name = f"{TEXTURE_DIR}/{class_id}_{stream[0]}.ctex"
-                tx.ArrayTexture(fmt, base, base, [entry[index] for entry in ordered]).write(out_dir / name)
-                files[stream] = name
-            class_files[class_id] = {"size": size, "layers": len(ordered), **files}
+            if use_wtex:
+                results = dict(pool.map(_bake_set_wtex, jobs, chunksize=2))
+                ordered = [results[key] for key in texture_class.keys]
+                files: dict[str, str] = {}
+                c_name = f"{TEXTURE_DIR}/{class_id}_c.wtex"
+                tx.WtexArray(
+                    tx.FORMAT_BC7_SRGB,
+                    size,
+                    size,
+                    [entry[0] for entry in ordered],
+                    mips=True,
+                    avif=True,
+                    alpha_scales=[entry[3] for entry in ordered] if texture_class.alpha else None,
+                ).write(out_dir / c_name)
+                files["color"] = c_name
+                n_name = f"{TEXTURE_DIR}/{class_id}_n.wtex"
+                tx.WtexArray(
+                    tx.FORMAT_BC5,
+                    detail,
+                    detail,
+                    [entry[1] for entry in ordered],
+                    mips=True,
+                    normal_la=False,
+                    avif=True,
+                ).write(out_dir / n_name)
+                files["normal"] = n_name
+                m_name = f"{TEXTURE_DIR}/{class_id}_m.wtex"
+                tx.WtexArray(
+                    tx.FORMAT_BC7,
+                    detail,
+                    detail,
+                    [entry[2] for entry in ordered],
+                    mips=True,
+                    avif=True,
+                ).write(out_dir / m_name)
+                files["mask"] = m_name
+            else:
+                results_c = dict(pool.map(_bake_set, jobs, chunksize=2))
+                ordered_c = [results_c[key] for key in texture_class.keys]
+                color_format = tx.FORMATS["color_alpha"] if texture_class.alpha else tx.FORMATS["color"]
+                files = {}
+                for stream, fmt, base, index in (
+                    ("color", color_format, size, 0),
+                    ("normal", tx.FORMATS["normal"], detail, 1),
+                    ("mask", tx.FORMATS["mask"], detail, 2),
+                ):
+                    name = f"{TEXTURE_DIR}/{class_id}_{stream[0]}.ctex"
+                    tx.ArrayTexture(fmt, base, base, [entry[index] for entry in ordered_c]).write(out_dir / name)
+                    files[stream] = name
+            class_files[class_id] = {"size": size, "layers": len(texture_class.keys), **files}
             _log(f"textures {class_id}: {len(texture_class.keys)} sets at {size} in {time.time() - started:.1f}s")
     return class_files
 
 
 def bake_overlays(
-    specs: list[MaterialSpec | None], source: tx.TextureSource, out_dir: Path
+    specs: list[MaterialSpec | None], source: tx.TextureSource, out_dir: Path, *, use_wtex: bool = False
 ) -> tuple[dict[str, int], dict[str, Any] | None]:
     names = sorted({spec.overlay for spec in specs if spec is not None and spec.overlay})
     if not names:
         return {}, None
+    if use_wtex:
+        blobs = [tx.encode_webp_linear(source.load(name, OVERLAY_SIZE), channels=3, quality=88) for name in names]
+        file = f"{TEXTURE_DIR}/overlay.wtex"
+        tx.WtexArray(tx.FORMAT_BC7, OVERLAY_SIZE, OVERLAY_SIZE, blobs, mips=True).write(out_dir / file)
+        return {name: index for index, name in enumerate(names)}, {"file": file, "layers": len(blobs)}
     levels = [tx.mip_chain(source.load(name, OVERLAY_SIZE), "mask") for name in names]
     fmt = tx.FORMATS["overlay"]
     chains = [[tx.encode_level(level, fmt) for level in chain] for chain in levels]
@@ -594,11 +658,12 @@ def build(
     layers, classes, assignment, alpha_reference = plan_classes(primitives, specs, texture_source, options)
     _log(f"{len(layers)} texture sets in {len(classes)} classes: " + ", ".join(f"{c.id}x{len(c.keys)}" for c in classes.values()))
 
+    use_wtex = options.texture_format == "wtex"
     if previous is None:
         textures: dict[str, Any] = {
             "classes": bake_textures(layers, classes, alpha_reference, map_dir, out_dir, options)
         }
-        overlay_index, overlay_info = bake_overlays(specs, texture_source, out_dir)
+        overlay_index, overlay_info = bake_overlays(specs, texture_source, out_dir, use_wtex=use_wtex)
         if overlay_info is not None:
             textures["overlay"] = overlay_info
 
@@ -607,7 +672,8 @@ def build(
 
         _log(f"lightmaps at {options.lightmap_size}")
         result = lighting.pack_lightmaps(
-            map_dir / "lightmaps", out_dir / TEXTURE_DIR, options.lightmap_size, options.lightmap_size * 2, texconv
+            map_dir / "lightmaps", out_dir / TEXTURE_DIR, options.lightmap_size, options.lightmap_size * 2, texconv,
+            use_wtex=use_wtex,
         )
         textures["lightmaps"] = {name: f"{TEXTURE_DIR}/{file}" for name, file in result.files.items()}
 
@@ -652,6 +718,8 @@ def build(
         entity_layout.node_objects, wetness_coverage,
     )
     del primitives
+    if options.base_error > 0:
+        geo.simplify_base(pieces, options.base_error, options.lod_attribute_scale)
     geo.add_lod(pieces, options.lod_error, options.lod_attribute_scale)
     cell_table = visibility.CellTable(world_min)
     for piece in pieces:
@@ -678,7 +746,7 @@ def build(
 
     key_fields = ["family", "doubleSided", "class1", "class2", "depthBias", "detail", "object"]
     geo_dir = out_dir / "geo"
-    records = geo.write_chunks(pieces, geo_dir, cell_table.index)
+    records = geo.write_chunks(pieces, geo_dir, cell_table.index, quantize_uv=options.quantize_uv)
     del pieces
     geometry = {"dir": "geo", "lodError": options.lod_error, "chunks": geo.records_json(records, key_fields)}
     geometry_report: dict[str, Any] = {
@@ -703,7 +771,7 @@ def build(
 
     manifest = {
         "format": "cs2render",
-        "version": 5,
+        "version": 6 if (use_wtex or options.quantize_uv) else 5,
         "map": map_name,
         "units": "source-inches",
         "bounds": {"min": [round(float(x), 2) for x in world_min], "max": [round(float(x), 2) for x in world_max]},
@@ -761,9 +829,11 @@ def _compress_file(path: Path) -> None:
 
 
 def compress_package(out_dir: Path) -> None:
-    """Gzips every package file except the manifest and the GLBs (meshopt-compressed, loaded as-is), in place."""
+    """Gzips every package file except the manifest, GLBs, and WTEX (already WebP-compressed), in place."""
     files = [
-        path for path in sorted(out_dir.rglob("*")) if path.is_file() and path.name != "map.json" and path.suffix != ".glb"
+        path
+        for path in sorted(out_dir.rglob("*"))
+        if path.is_file() and path.name != "map.json" and path.suffix not in (".glb", ".wtex")
     ]
     with ProcessPoolExecutor() as pool:
         list(pool.map(_compress_file, files, chunksize=8))
