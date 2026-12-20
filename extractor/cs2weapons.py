@@ -186,6 +186,10 @@ CHARACTER_MODELS: tuple[tuple[str, str], ...] = (
     ("ct", "agents/models/ctm_sas/ctm_sas.vmdl_c"),
     ("t", "agents/models/tm_phoenix/tm_phoenix.vmdl_c"),
 )
+# Character materials using Valve's `F_EYEBALLS` shader layer (glTF drops the iris overlay, leaving blank white sclera).
+CHARACTER_EYEBALL_VMATS: dict[str, str] = {
+    "t": "characters/models/tm_phoenix/materials/tm_phoenix_v2_balaclava_varianta.vmat_c",
+}
 CHARACTER_MODEL_ARGS = [
     *GLTF, "--gltf_animation_list", "__none__", "--gltf_mesh_list", "thirdperson_body,thirdperson_default_gloves",
     "--gltf_export_materials", "--gltf_textures_adapt",
@@ -432,9 +436,21 @@ def bake_characters(
         exports[side] = export
     for side, _ in models:
         _log(f"baking character {side}")
+        eye_args: list[str] = []
+        eye_vmat = CHARACTER_EYEBALL_VMATS.get(side)
+        if eye_vmat:
+            eye_dir = work_dir / "models" / side / "eyeballs"
+            vmat_out = eye_dir / re.sub(r"_c$", "", eye_vmat)
+            if not vmat_out.is_file():
+                _export(cli, vpk, [eye_vmat], eye_dir, [], ".vmat")
+            if vmat_out.is_file():
+                eye_args = [f"--eyeballs={vmat_out}"]
         _node(
             "bake-character.mjs",
-            ["--model", str(exports[side]), str(out_dir / f"{side}.glb"), f"--texture-size={texture_size}", f"--ratio={ratio}"],
+            [
+                "--model", str(exports[side]), str(out_dir / f"{side}.glb"),
+                f"--texture-size={texture_size}", f"--ratio={ratio}", *eye_args,
+            ],
         )
     if only and "anims" not in only:
         return
@@ -469,7 +485,7 @@ def build(
     work_dir: Path,
     only: Sequence[str] = (),
     target_verts: str = "15%",
-    texture_size: int = 512,
+    texture_size: int = 1024,
     sets: Sequence[str] = ("world", "fp", "characters"),
     character_texture_size: int = 1024,
     character_ratio: float = 0.5,

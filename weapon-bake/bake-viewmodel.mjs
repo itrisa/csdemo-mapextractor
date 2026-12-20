@@ -40,11 +40,11 @@ const clips = args.filter((a) => a.startsWith('--clip=')).map((a) => {
 const arms = args.includes('--arms');
 const sizeArg = args.find((a) => a.startsWith('--texture-size='));
 /** Long side of each baked base-color texture. */
-const textureSize = sizeArg ? Number(sizeArg.split('=')[1]) : 512;
+const textureSize = sizeArg ? Number(sizeArg.split('=')[1]) : 1024;
 const [input, output] = args.filter((a) => !a.startsWith('--'));
 if (!input || !output || (!arms && clips.length === 0) || !(textureSize > 0)) {
-  console.error('Usage: node bake-viewmodel.mjs <model-export.glb> <out.glb> --clip=<role>:<clip.glb> ... [--texture-size=512]\n'
-    + '       node bake-viewmodel.mjs --arms <arms-export.glb> <out.glb> [--texture-size=512]');
+  console.error('Usage: node bake-viewmodel.mjs <model-export.glb> <out.glb> --clip=<role>:<clip.glb> ... [--texture-size=1024]\n'
+    + '       node bake-viewmodel.mjs --arms <arms-export.glb> <out.glb> [--texture-size=1024]');
   process.exit(1);
 }
 
@@ -54,11 +54,14 @@ const SKIP_MATERIALS = /sticker_gaps|flame|chargemete|panorama|digits/i;
 const SKINNED_ATTRIBUTES = ['POSITION', 'NORMAL', 'TEXCOORD_0', 'JOINTS_0', 'WEIGHTS_0'];
 const REST_EPSILON = 1e-5;
 const DEFAULT_ROUGHNESS = 0.7;
-const WEBP_QUALITY = 85;
+const COLOR_WEBP = { quality: 90, smartSubsample: true };
 /** The packed occlusion/roughness/metalness map is baked at this fraction of the color map's size. */
 const ORM_SCALE = 0.5;
-// Lossy WebP mixes channels through YUV; a higher quality and sharp chroma keep the packed ORM usable.
-const ORM_WEBP = { quality: 90, smartSubsample: true };
+/** Tangent-space normals stay at full color-map resolution so serrations, markings, and glove stitches stay sharp. */
+const NORMAL_SCALE = 1.0;
+// VP8L near-lossless stays in RGB (no YUV 4:2:0 chroma subsampling or 8×8 DCT blocks) so normal X/Y and ORM R/G/B never bleed.
+const ORM_WEBP = { nearLossless: true, quality: 55, effort: 6 };
+const NORMAL_WEBP = { nearLossless: true, quality: 45, effort: 6 };
 /** Smaller ORM sources are placeholders; their average becomes constant factors instead. */
 const MIN_ORM_SIZE = 64;
 
@@ -82,7 +85,7 @@ await out.transform(
   weld(),
   dedup(),
   prune({ keepLeaves: true }),
-  quantize({ quantizePosition: 14, quantizeNormal: 8, quantizeWeight: 8, quantizeTexcoord: 12 }),
+  quantize({ quantizePosition: 14, quantizeNormal: 12, quantizeWeight: 8, quantizeTexcoord: 14 }),
   reorder({ encoder: MeshoptEncoder }),
 );
 out.createExtension(EXTMeshoptCompression).setRequired(true)
@@ -118,10 +121,12 @@ async function bakeWeapon(doc) {
   // The idle clip (or the first one) provides both skeletons and the rest pose.
   const ordered = [...clips].sort((a, b) => (b.role === 'idle') - (a.role === 'idle'));
   const clipDocs = await Promise.all(ordered.map((clip) => readSource(clip.path)));
-  const skeletonRoot = (clipDoc, pattern) => clipDoc.getRoot().listScenes()[0].listChildren()
-    .find((n) => pattern.test(n.getName()) && !n.getMesh());
-  const viewRoot = skeletonRoot(clipDocs[0], /characters\/viewmodel\.vnmskel$/);
-  const weaponRoot = skeletonRoot(clipDocs[0], /skeletons\/weapons\/.*\.vnmskel$/);
+  const rootSkeletons = clipDocs[0].getRoot().listScenes()[0].listChildren()
+    .filter((n) => !n.getMesh() && n.listChildren().length > 0);
+  const viewRoot = rootSkeletons.find((n) => /(^|\/)viewmodel(\.vnmskel)?$/.test(n.getName()));
+  const weaponRoot = rootSkeletons.find(
+    (n) => n !== viewRoot && (/skeletons\/weapons\/.*\.vnmskel$/.test(n.getName()) || rootSkeletons.length === 2),
+  );
   if (!viewRoot || !weaponRoot) throw new Error('Clip export has no viewmodel/weapon skeleton: ' + ordered[0].path);
   const viewmodel = copyTree(viewRoot).setName('viewmodel');
   const weaponRig = copyTree(weaponRoot).setName('weapon_rig');
@@ -188,7 +193,7 @@ async function bakeMaterial(source) {
   const width = Math.max(1, Math.round(srcWidth * scale));
   const height = Math.max(1, Math.round(srcHeight * scale));
   const webp = await sharp(colorImage).removeAlpha().resize(width, height, { kernel: 'lanczos3' })
-    .webp({ quality: WEBP_QUALITY }).toBuffer();
+    .webp(COLOR_WEBP).toBuffer();
   const name = source.getName();
   const texture = out.createTexture(name).setImage(webp).setMimeType('image/webp').setURI(`${name}.webp`);
   const material = out.createMaterial(name).setBaseColorTexture(texture);
@@ -199,7 +204,7 @@ async function bakeMaterial(source) {
   if (ormSize && Math.min(ormSize.width, ormSize.height) >= MIN_ORM_SIZE) {
     const ormWidth = Math.max(1, Math.round(width * ORM_SCALE));
     const ormHeight = Math.max(1, Math.round(height * ORM_SCALE));
-    const ormWebp = await sharp(ormImage).removeAlpha().resize(ormWidth, ormHeight).webp(ORM_WEBP).toBuffer();
+    const ormWebp = await sharp(ormImage).removeAlpha().resize(ormWidth, ormHeight, { kernel: 'lanczos3' }).webp(ORM_WEBP).toBuffer();
     const orm = out.createTexture(`${name}_orm`).setImage(ormWebp).setMimeType('image/webp').setURI(`${name}_orm.webp`);
     material.setOcclusionTexture(orm).setMetallicRoughnessTexture(orm).setRoughnessFactor(1).setMetallicFactor(1);
     summary += `, orm ${ormWidth}x${ormHeight} ${(ormWebp.length / 1024).toFixed(1)} KB`;
@@ -214,13 +219,22 @@ async function bakeMaterial(source) {
     material.setRoughnessFactor(Number(roughness.toFixed(3))).setMetallicFactor(Number(metallic.toFixed(3)));
     summary += `, roughness ${roughness.toFixed(2)}, metalness ${metallic.toFixed(2)}`;
   }
-  // Tangent-space normal map (glTF convention), at the ORM's size; placeholders are dropped.
+  // Tangent-space normal map (glTF convention) at full color-map size in VP8L RGB (no 4:2:0 chroma blur); placeholders dropped.
+  // Flatten B = 255 since the client reconstructs Z = sqrt(1 - x^2 - y^2) from RG, cutting VP8L size ~30% losslessly.
   const normalImage = source.getNormalTexture()?.getImage();
   const normalSize = normalImage?.length ? await sharp(normalImage).metadata() : null;
   if (normalSize && Math.min(normalSize.width, normalSize.height) >= MIN_ORM_SIZE) {
-    const normalWidth = Math.max(1, Math.round(width * ORM_SCALE));
-    const normalHeight = Math.max(1, Math.round(height * ORM_SCALE));
-    const normalWebp = await sharp(normalImage).removeAlpha().resize(normalWidth, normalHeight).webp(ORM_WEBP).toBuffer();
+    const normalWidth = Math.max(1, Math.min(normalSize.width, Math.round(width * NORMAL_SCALE)));
+    const normalHeight = Math.max(1, Math.min(normalSize.height, Math.round(height * NORMAL_SCALE)));
+    const { data: nRaw, info: nInfo } = await sharp(normalImage)
+      .removeAlpha()
+      .resize(normalWidth, normalHeight, { kernel: 'lanczos3' })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    for (let i = 2; i < nRaw.length; i += 3) nRaw[i] = 255;
+    const normalWebp = await sharp(nRaw, { raw: { width: nInfo.width, height: nInfo.height, channels: 3 } })
+      .webp(NORMAL_WEBP)
+      .toBuffer();
     const normal = out.createTexture(`${name}_normal`).setImage(normalWebp).setMimeType('image/webp')
       .setURI(`${name}_normal.webp`);
     material.setNormalTexture(normal);

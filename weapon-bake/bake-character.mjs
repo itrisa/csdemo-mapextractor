@@ -39,10 +39,15 @@ const option = (name, fallback) => {
   const arg = args.find((a) => a.startsWith(`--${name}=`));
   return arg ? Number(arg.split('=')[1]) : fallback;
 };
+const strOption = (name) => {
+  const arg = args.find((a) => a.startsWith(`--${name}=`));
+  return arg ? arg.slice(`--${name}=`.length) : null;
+};
 const mode = args.includes('--model') ? 'model' : args.includes('--anims') ? 'anims' : null;
 const [input, output] = args.filter((a) => !a.startsWith('--'));
 const textureSize = option('texture-size', 1024);
 const ratio = option('ratio', 0.5);
+const eyeballsVmat = strOption('eyeballs');
 if (!mode || !input || !output || !(textureSize > 0) || !(ratio > 0 && ratio <= 1)) {
   console.error('Usage: node bake-character.mjs --model <agent-export.glb> <out.glb> [--texture-size=1024] [--ratio=0.5]\n'
     + '       node bake-character.mjs --anims <spec.json> <out.glb>');
@@ -121,8 +126,10 @@ async function bakeModel(doc) {
     if (!copy) throw new Error('Missing joint ' + joint.getName());
     outSkin.addJoint(copy);
   }
+  const eyeSpec = eyeballsVmat ? await loadEyeballSpec(eyeballsVmat, skin) : null;
   // Both meshes share one joint list, so they can share the skin and merge per material.
   const groups = new Map();
+  const sourcePrimsByMat = new Map();
   for (const node of nodes) {
     const joints = node.getSkin().listJoints().map((j) => j.getName()).join();
     if (joints !== skin.listJoints().map((j) => j.getName()).join()) throw new Error('Meshes with different skins');
@@ -133,48 +140,226 @@ async function bakeModel(doc) {
         if (!attribute) throw new Error(`Primitive without ${semantic}`);
         copy.setAttribute(semantic, copyAccessor(attribute));
       }
-      groups.set(prim.getMaterial(), [...(groups.get(prim.getMaterial()) ?? []), copy]);
+      const mat = prim.getMaterial();
+      groups.set(mat, [...(groups.get(mat) ?? []), copy]);
+      sourcePrimsByMat.set(mat, [...(sourcePrimsByMat.get(mat) ?? []), prim]);
     }
   }
   const mesh = out.createMesh('body');
   for (const [material, list] of groups) {
     const primitive = list.length === 1 ? list[0] : joinPrimitives(list);
     if (list.length > 1) for (const copy of list) copy.dispose();
-    mesh.addPrimitive(primitive.setMaterial(await bakeMaterial(material)));
+    const matEye = eyeSpec && material.getName() === eyeSpec.materialName ? eyeSpec : null;
+    mesh.addPrimitive(primitive.setMaterial(await bakeMaterial(material, matEye, sourcePrimsByMat.get(material))));
   }
   scene.addChild(out.createNode('body').setMesh(mesh).setSkin(outSkin));
 }
 
+/** Parses a decompiled `F_EYEBALLS` `.vmat` and extracts `eyeball_l`/`eyeball_r` world centers from the skin IBMs. */
+async function loadEyeballSpec(vmatPath, skin) {
+  const text = readFileSync(vmatPath, 'utf8');
+  const getStr = (key) => text.match(new RegExp(`"${key}"\\s+"([^"]+)"`))?.[1] ?? null;
+  const getNum = (key, fb) => { const m = text.match(new RegExp(`"${key}"\\s+"([^"]+)"`)); return m ? Number(m[1]) : fb; };
+  const maskRel = getStr('TextureEyeMask1');
+  const albedoRel = getStr('TextureEyeAlbedo1');
+  if (!maskRel || !albedoRel) return null;
+  const norm = vmatPath.replace(/\\/g, '/');
+  const idx = norm.indexOf('/characters/');
+  const rootDir = idx >= 0 ? norm.slice(0, idx) : dirname(vmatPath);
+  const resolveTex = (rel) => {
+    const direct = join(rootDir, rel);
+    if (existsSync(direct)) return direct;
+    const sibling = join(dirname(vmatPath), rel.split('/').pop());
+    return existsSync(sibling) ? sibling : null;
+  };
+  const maskPath = resolveTex(maskRel);
+  const albedoPath = resolveTex(albedoRel);
+  if (!maskPath || !albedoPath) return null;
+
+  const joints = skin.listJoints();
+  const ibmArr = skin.getInverseBindMatrices().getArray();
+  const jointWorldPos = (targetName) => {
+    const ji = joints.findIndex((j) => j.getName() === targetName);
+    if (ji < 0) return null;
+    const o = ji * 16;
+    const m = ibmArr;
+    return [
+      -(m[o + 0] * m[o + 12] + m[o + 1] * m[o + 13] + m[o + 2] * m[o + 14]),
+      -(m[o + 4] * m[o + 12] + m[o + 5] * m[o + 13] + m[o + 6] * m[o + 14]),
+      -(m[o + 8] * m[o + 12] + m[o + 9] * m[o + 13] + m[o + 10] * m[o + 14]),
+    ];
+  };
+  const eyeL = jointWorldPos('eyeball_l');
+  const eyeR = jointWorldPos('eyeball_r');
+  if (!eyeL || !eyeR) return null;
+  const materialName = norm.split('/').pop().replace(/\.vmat$/i, '');
+  const radiusM = getNum('g_flEyeBallRadius1', 0.6) * 0.0254;
+  const irisSize = getNum('g_flEyeIrisSize1', 1.0);
+  const pupilSize = getNum('g_flEyePupilSize1', 0.156);
+  const eyeAlbedo = await sharp(albedoPath).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  return { materialName, maskPath, eyeAlbedo, eyeL, eyeR, radiusM, irisSize, pupilSize };
+}
+
+/** Projects Valve's `F_EYEBALLS` iris + procedural pupil onto the balaclava color buffer inside `EyeMask1`. */
+async function compositeEyeballs(colorRaw, width, height, eyeSpec, prims) {
+  const { data: maskData } = await sharp(eyeSpec.maskPath)
+    .removeAlpha().resize(width, height, { kernel: 'lanczos3' }).raw().toBuffer({ resolveWithObject: true });
+  let mx0 = width, mx1 = 0, my0 = height, my1 = 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (maskData[(y * width + x) * 3] > 4) {
+        if (x < mx0) mx0 = x; if (x > mx1) mx1 = x;
+        if (y < my0) my0 = y; if (y > my1) my1 = y;
+      }
+    }
+  }
+  if (mx1 < mx0) return;
+
+  const { data: eaData, info: eaInfo } = eyeSpec.eyeAlbedo;
+  const ew = eaInfo.width;
+  const eh = eaInfo.height;
+  const sampleEye = (u, v) => {
+    const fx = Math.max(0, Math.min(ew - 1.001, u * ew - 0.5));
+    const fy = Math.max(0, Math.min(eh - 1.001, v * eh - 0.5));
+    const x0 = Math.floor(fx), y0 = Math.floor(fy);
+    const x1 = Math.min(ew - 1, x0 + 1), y1 = Math.min(eh - 1, y0 + 1);
+    const tx = fx - x0, ty = fy - y0;
+    const o00 = (y0 * ew + x0) * 3, o10 = (y0 * ew + x1) * 3;
+    const o01 = (y1 * ew + x0) * 3, o11 = (y1 * ew + x1) * 3;
+    const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+    return [
+      eaData[o00] * w00 + eaData[o10] * w10 + eaData[o01] * w01 + eaData[o11] * w11,
+      eaData[o00 + 1] * w00 + eaData[o10 + 1] * w10 + eaData[o01 + 1] * w01 + eaData[o11 + 1] * w11,
+      eaData[o00 + 2] * w00 + eaData[o10 + 2] * w10 + eaData[o01 + 2] * w01 + eaData[o11 + 2] * w11,
+    ];
+  };
+
+  const uvScale = eyeSpec.irisSize / (2 * eyeSpec.radiusM);
+  const pupilR = 0.195 * (0.28 + eyeSpec.pupilSize * 0.45);
+  const written = new Uint8Array(width * height);
+  const smoothstep = (e0, e1, x) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
+
+  for (const prim of prims) {
+    const pos = prim.getAttribute('POSITION').getArray();
+    const uv = prim.getAttribute('TEXCOORD_0').getArray();
+    const idx = prim.getIndices().getArray();
+    for (let t = 0; t < idx.length; t += 3) {
+      const i0 = idx[t], i1 = idx[t + 1], i2 = idx[t + 2];
+      const u0 = uv[i0 * 2] * width, v0 = uv[i0 * 2 + 1] * height;
+      const u1 = uv[i1 * 2] * width, v1 = uv[i1 * 2 + 1] * height;
+      const u2 = uv[i2 * 2] * width, v2 = uv[i2 * 2 + 1] * height;
+      const bx0 = Math.max(mx0, Math.floor(Math.min(u0, u1, u2)) - 1);
+      const bx1 = Math.min(mx1, Math.ceil(Math.max(u0, u1, u2)) + 1);
+      const by0 = Math.max(my0, Math.floor(Math.min(v0, v1, v2)) - 1);
+      const by1 = Math.min(my1, Math.ceil(Math.max(v0, v1, v2)) + 1);
+      if (bx1 < bx0 || by1 < by0) continue;
+      const det = (u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0);
+      if (Math.abs(det) < 1e-6) continue;
+      const invDet = 1 / det;
+      const p0x = pos[i0 * 3], p0y = pos[i0 * 3 + 1], p0z = pos[i0 * 3 + 2];
+      const p1x = pos[i1 * 3], p1y = pos[i1 * 3 + 1], p1z = pos[i1 * 3 + 2];
+      const p2x = pos[i2 * 3], p2y = pos[i2 * 3 + 1], p2z = pos[i2 * 3 + 2];
+      for (let py = by0; py <= by1; py++) {
+        for (let px = bx0; px <= bx1; px++) {
+          const pix = py * width + px;
+          if (written[pix]) continue;
+          const m = maskData[pix * 3] / 255;
+          if (m <= 0.004) continue;
+          const sx = px + 0.5, sy = py + 0.5;
+          const b1 = ((sx - u0) * (v2 - v0) - (u2 - u0) * (sy - v0)) * invDet;
+          const b2 = ((u1 - u0) * (sy - v0) - (sx - u0) * (v1 - v0)) * invDet;
+          const b0 = 1 - b1 - b2;
+          if (b0 < -0.05 || b1 < -0.05 || b2 < -0.05) continue;
+          written[pix] = 1;
+          const wx = b0 * p0x + b1 * p1x + b2 * p2x;
+          const wy = b0 * p0y + b1 * p1y + b2 * p2y;
+          const wz = b0 * p0z + b1 * p1z + b2 * p2z;
+          const eye = wx >= 0 ? eyeSpec.eyeL : eyeSpec.eyeR;
+          const dx = wx - eye[0];
+          const dy = wy - eye[1];
+          const eu = 0.5 + dx * uvScale;
+          const ev = 0.5 - dy * uvScale;
+          let [er, eg, eb] = sampleEye(eu, ev);
+          // Procedural dark pupil (Valve's EyeAlbedo1 stores iris + sclera without the black pupil).
+          const rUv = Math.hypot(eu - 0.5, ev - 0.5);
+          const pupil = 1 - smoothstep(pupilR - 0.010, pupilR + 0.012, rUv);
+          er = er * (1 - pupil) + 10 * pupil;
+          eg = eg * (1 - pupil) + 8 * pupil;
+          eb = eb * (1 - pupil) + 8 * pupil;
+          // Soft upper-eyelid ambient shadow so the eyeballs sit naturally inside the socket.
+          const lidShade = 1 - 0.28 * smoothstep(0.001, 0.006, dy);
+          er *= lidShade; eg *= lidShade; eb *= lidShade;
+          const o = pix * 3;
+          colorRaw[o + 0] = Math.round(colorRaw[o + 0] * (1 - m) + er * m);
+          colorRaw[o + 1] = Math.round(colorRaw[o + 1] * (1 - m) + eg * m);
+          colorRaw[o + 2] = Math.round(colorRaw[o + 2] * (1 - m) + eb * m);
+        }
+      }
+    }
+  }
+}
+
 /** WebP colour map at `textureSize`, half-size ORM and normal maps (placeholders become constant factors). */
-async function bakeMaterial(source) {
+async function bakeMaterial(source, eyeSpec = null, sourcePrims = null) {
   const name = source.getName();
   const material = out.createMaterial(name);
   const colorImage = source.getBaseColorTexture()?.getImage();
   const colorSize = colorImage?.length ? await sharp(colorImage).metadata() : null;
+  let width = 0;
+  let height = 0;
+  let summary = '';
   if (!colorSize || Math.min(colorSize.width, colorSize.height) < MIN_MAP_SIZE) {
-    // Placeholder colour (e.g. gas mask lenses): a constant factor.
+    // Placeholder colour (e.g. gas mask lenses): keep constant base colour, but still bake real ORM/normal maps below.
     const { channels } = colorImage?.length ? await sharp(colorImage).stats() : { channels: [{ mean: 128 }, { mean: 128 }, { mean: 128 }] };
     const factor = channels.slice(0, 3).map((c) => srgbToLinear(c.mean / 255));
-    material.setBaseColorFactor([...factor, 1]).setRoughnessFactor(DEFAULT_ROUGHNESS).setMetallicFactor(0);
-    console.log(`  ${name}: constant colour`);
-    return material;
+    material.setBaseColorFactor([...factor, 1]);
+    summary = 'constant colour';
+  } else {
+    const scale = Math.min(1, textureSize / Math.max(colorSize.width, colorSize.height));
+    width = Math.max(1, Math.round(colorSize.width * scale));
+    height = Math.max(1, Math.round(colorSize.height * scale));
+    let webp;
+    if (eyeSpec && sourcePrims?.length) {
+      const { data: colorRaw } = await sharp(colorImage)
+        .removeAlpha().resize(width, height, { kernel: 'lanczos3' }).raw().toBuffer({ resolveWithObject: true });
+      await compositeEyeballs(colorRaw, width, height, eyeSpec, sourcePrims);
+      webp = await sharp(colorRaw, { raw: { width, height, channels: 3 } }).webp({ quality: WEBP_QUALITY }).toBuffer();
+    } else {
+      webp = await sharp(colorImage).removeAlpha().resize(width, height, { kernel: 'lanczos3' })
+        .webp({ quality: WEBP_QUALITY }).toBuffer();
+    }
+    material.setBaseColorTexture(out.createTexture(name).setImage(webp).setMimeType('image/webp').setURI(`${name}.webp`));
+    summary = `${width}x${height} webp ${(webp.length / 1024).toFixed(1)} KB${eyeSpec ? ' (+eyes)' : ''}`;
   }
-  const scale = Math.min(1, textureSize / Math.max(colorSize.width, colorSize.height));
-  const width = Math.max(1, Math.round(colorSize.width * scale));
-  const height = Math.max(1, Math.round(colorSize.height * scale));
-  const webp = await sharp(colorImage).removeAlpha().resize(width, height, { kernel: 'lanczos3' })
-    .webp({ quality: WEBP_QUALITY }).toBuffer();
-  material.setBaseColorTexture(out.createTexture(name).setImage(webp).setMimeType('image/webp').setURI(`${name}.webp`));
-  let summary = `${width}x${height} webp ${(webp.length / 1024).toFixed(1)} KB`;
-  const mapWidth = Math.max(1, Math.round(width * MAP_SCALE));
-  const mapHeight = Math.max(1, Math.round(height * MAP_SCALE));
+  const maxMapLong = Math.max(1, Math.round(textureSize * MAP_SCALE));
+  const mapDims = (srcSize) => {
+    if (width > 0 && height > 0) return [Math.max(1, Math.round(width * MAP_SCALE)), Math.max(1, Math.round(height * MAP_SCALE))];
+    const s = Math.min(1, maxMapLong / Math.max(srcSize.width, srcSize.height));
+    return [Math.max(1, Math.round(srcSize.width * s)), Math.max(1, Math.round(srcSize.height * s))];
+  };
   const ormImage = source.getOcclusionTexture()?.getImage();
   const ormSize = ormImage?.length ? await sharp(ormImage).metadata() : null;
   if (ormSize && Math.min(ormSize.width, ormSize.height) >= MIN_MAP_SIZE) {
-    const ormWebp = await sharp(ormImage).removeAlpha().resize(mapWidth, mapHeight).webp(MAP_WEBP).toBuffer();
+    const [mapWidth, mapHeight] = mapDims(ormSize);
+    let ormWebp;
+    if (eyeSpec) {
+      // Give the wet cornea low roughness (~0.10) inside EyeMask1 so eyeballs catch realistic map specular glints.
+      const { data: ormRaw } = await sharp(ormImage).removeAlpha().resize(mapWidth, mapHeight).raw().toBuffer({ resolveWithObject: true });
+      const { data: eyeMaskOrm } = await sharp(eyeSpec.maskPath).removeAlpha().resize(mapWidth, mapHeight).raw().toBuffer({ resolveWithObject: true });
+      for (let i = 0; i < mapWidth * mapHeight; i++) {
+        const m = eyeMaskOrm[i * 3] / 255;
+        if (m <= 0.02) continue;
+        const o = i * 3;
+        ormRaw[o + 1] = Math.round(ormRaw[o + 1] * (1 - m) + 26 * m);
+        ormRaw[o + 2] = Math.round(ormRaw[o + 2] * (1 - m));
+      }
+      ormWebp = await sharp(ormRaw, { raw: { width: mapWidth, height: mapHeight, channels: 3 } }).webp(MAP_WEBP).toBuffer();
+    } else {
+      ormWebp = await sharp(ormImage).removeAlpha().resize(mapWidth, mapHeight).webp(MAP_WEBP).toBuffer();
+    }
     const orm = out.createTexture(`${name}_orm`).setImage(ormWebp).setMimeType('image/webp').setURI(`${name}_orm.webp`);
     material.setOcclusionTexture(orm).setMetallicRoughnessTexture(orm).setRoughnessFactor(1).setMetallicFactor(1);
-    summary += `, orm ${(ormWebp.length / 1024).toFixed(1)} KB`;
+    summary += `, orm ${mapWidth}x${mapHeight} ${(ormWebp.length / 1024).toFixed(1)} KB`;
   } else {
     let roughness = DEFAULT_ROUGHNESS;
     let metallic = 0;
@@ -189,10 +374,11 @@ async function bakeMaterial(source) {
   const normalImage = source.getNormalTexture()?.getImage();
   const normalSize = normalImage?.length ? await sharp(normalImage).metadata() : null;
   if (normalSize && Math.min(normalSize.width, normalSize.height) >= MIN_MAP_SIZE) {
+    const [mapWidth, mapHeight] = mapDims(normalSize);
     const normalWebp = await sharp(normalImage).removeAlpha().resize(mapWidth, mapHeight).webp(MAP_WEBP).toBuffer();
     material.setNormalTexture(out.createTexture(`${name}_normal`).setImage(normalWebp).setMimeType('image/webp')
       .setURI(`${name}_normal.webp`));
-    summary += `, normal ${(normalWebp.length / 1024).toFixed(1)} KB`;
+    summary += `, normal ${mapWidth}x${mapHeight} ${(normalWebp.length / 1024).toFixed(1)} KB`;
   }
   console.log(`  ${name}: ${summary}`);
   return material;

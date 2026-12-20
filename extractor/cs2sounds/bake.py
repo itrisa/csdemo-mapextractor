@@ -152,8 +152,9 @@ CORE: dict[str, str] = {
 FOLEY_SKIP = re.compile(r"\.(Single|Silenced|SilencedShot)$|^Weapon_Knife\.(Swish|Hit|Slash|Stab)|\.Throw$")
 
 SOUND_KBPS = 48
+SHOT_STEREO_KBPS = 64
 AMBIENCE_KBPS = 16
-OPUS_ARGS = ["-ac", "1", "-ar", "48000", "-c:a", "libopus", "-application", "audio", "-vbr", "on"]
+OPUS_ARGS = ["-ar", "48000", "-c:a", "libopus", "-application", "audio", "-vbr", "on"]
 
 
 def _log(message: str) -> None:
@@ -207,12 +208,13 @@ def _sound_info(cli: Path, vpk: Path, paths: Sequence[str]) -> dict[str, tuple[b
     return info
 
 
-def _opus_path(opus_dir: Path, path: str, kbps: int) -> Path:
-    return opus_dir / f"{kbps}k" / f"{path}.ogg"
+def _opus_path(opus_dir: Path, path: str, kbps: int, channels: int = 1) -> Path:
+    suffix = f"{kbps}k" if channels == 1 else f"{kbps}k_{channels}ch"
+    return opus_dir / suffix / f"{path}.ogg"
 
 
-def _encode(ffmpeg: str, decoded: Path, path: str, opus_dir: Path, kbps: int) -> Path | None:
-    target = _opus_path(opus_dir, path, kbps)
+def _encode(ffmpeg: str, decoded: Path, path: str, opus_dir: Path, kbps: int, channels: int = 1) -> Path | None:
+    target = _opus_path(opus_dir, path, kbps, channels)
     if target.is_file():
         return target
     source = next((decoded / Path(path).with_suffix(ext) for ext in (".wav", ".mp3") if (decoded / Path(path).with_suffix(ext)).is_file()), None)
@@ -221,7 +223,7 @@ def _encode(ffmpeg: str, decoded: Path, path: str, opus_dir: Path, kbps: int) ->
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_suffix(".part.ogg")
     completed = subprocess.run(
-        [ffmpeg, "-v", "error", "-y", "-i", str(source), *OPUS_ARGS, "-b:a", f"{kbps}k", "-map_metadata", "-1", str(partial)],
+        [ffmpeg, "-v", "error", "-y", "-i", str(source), "-ac", str(channels), *OPUS_ARGS, "-b:a", f"{kbps}k", "-map_metadata", "-1", str(partial)],
         capture_output=True, check=False,
     )
     if completed.returncode != 0 or not partial.is_file():
@@ -408,15 +410,21 @@ def build(
         step_files = [f for f in files_of(d["step_events"], d["table"]) if f not in global_bank]
         ambience_files = [f for f in files_of(d["events"], d["table"]) if f not in global_bank and f not in step_files]
         map_files[m] = [step_files, ambience_files]
+    # Keep close-range primary weapon shots stereo (matching CS2's unfiltered POV stereo) so wide stereo shots
+    # like Glock-18 and SSG 08 don't suffer L-R phase thinning under mono downmix.
+    stereo_shots = set(files_of(SHOTS.values(), table))
     ambience = {f for banks_of_map in map_files.values() for f in banks_of_map[1]}
-    bitrate = {f: ambience_kbps if f in ambience else SOUND_KBPS for f in global_bank}
+    channels = {f: 2 if f in stereo_shots else 1 for f in global_bank}
+    channels.update({f: 1 for f in ambience})
+    channels.update({f: 1 for banks_of_map in map_files.values() for f in banks_of_map[0]})
+    bitrate = {f: SHOT_STEREO_KBPS if f in stereo_shots else (ambience_kbps if f in ambience else SOUND_KBPS) for f in global_bank}
     bitrate.update({f: ambience_kbps for f in ambience})
     bitrate.update({f: SOUND_KBPS for banks_of_map in map_files.values() for f in banks_of_map[0]})
 
     every = sorted(bitrate)
     decoded = work_dir / "decoded"
     undecoded = [f for f in every if not any((decoded / Path(f).with_suffix(x)).is_file() for x in (".wav", ".mp3"))
-                 and not _opus_path(work_dir / "opus", f, bitrate[f]).is_file()]
+                 and not _opus_path(work_dir / "opus", f, bitrate[f], channels[f]).is_file()]
     if undecoded:
         _log(f"decoding {len(undecoded)} sounds")
         _decompile(cli, vpk, [f"{f}_c" for f in undecoded], decoded)
@@ -429,9 +437,9 @@ def build(
         info_file.write_text(json.dumps(info))
     loops = {f: bool(info.get(f, [False])[0]) for f in every}
 
-    _log(f"encoding {len(every)} sounds to Opus")
+    _log(f"encoding {len(every)} sounds to Opus ({len(stereo_shots)} stereo weapon shots)")
     with ThreadPoolExecutor(max_workers=max(2, (os.cpu_count() or 4))) as pool:
-        encoded = dict(zip(every, pool.map(lambda f: _encode(ffmpeg, decoded, f, work_dir / "opus", bitrate[f]), every)))
+        encoded = dict(zip(every, pool.map(lambda f: _encode(ffmpeg, decoded, f, work_dir / "opus", bitrate[f], channels[f]), every)))
     failed = sorted(f for f, path in encoded.items() if path is None)
 
     if output_dir.exists():

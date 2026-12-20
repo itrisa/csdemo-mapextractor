@@ -176,7 +176,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--set", nargs="*", default=["world", "fp", "characters"], choices=["world", "fp", "characters"], dest="sets"
     )
     weapons_parser.add_argument("--target-verts", default="15%", help="world-model vertex budget, count or share")
-    weapons_parser.add_argument("--texture-size", type=int, default=512, help="viewmodel colour map long side")
+    weapons_parser.add_argument("--texture-size", type=int, default=1024, help="viewmodel colour map long side")
     weapons_parser.add_argument("--character-texture-size", type=int, default=1024, help="player colour map long side")
     weapons_parser.add_argument("--character-ratio", type=float, default=0.5, help="player triangle share kept")
 
